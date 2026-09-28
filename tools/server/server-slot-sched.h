@@ -138,5 +138,5 @@ struct server_slot_sched {
 
     // lora: the lora config of the task
     // prompt_cache: nullptr if disabled
-    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const;
+    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache, bool has_tree) const;
 };

@@ -354,7 +354,7 @@ std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot
     return res;
 }
 
-server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const {
+server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache, bool has_tree) const {
     const server_slot_info * ret = nullptr;
 
     bool update_cache = false;
@@ -459,13 +459,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     }
 
     // cache prompts only for the tasks that reuse them
-    if (prompt_cache == nullptr || task.is_stateless()) {
+    if ((prompt_cache == nullptr && !has_tree) || task.is_stateless()) {
         return { ret->id, false };
     }
 
     // the checks above only tell if the outgoing state is worth saving
     // the cache can still hold a better start for this task, so ask it
-    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora);
+    update_cache = update_cache || (prompt_cache != nullptr && prompt_cache->has_better(*ret->prompt, task.tokens, lora));
 
     return { ret->id, update_cache };
 }
