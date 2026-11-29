@@ -32,7 +32,11 @@ License: BSD-3-Clause, see `LICENSE.txt`.
 3. `GemmSoftmax::run` caches `cudaFuncSetAttribute` in a function-local static
    instead of calling it on every launch.
 
-4. The mask-aware visitor itself lives in
+4. `include/cutlass/gemm/kernel/gemm.h`: forwards a stateful `TransformA`
+   payload through `Params` so the PV transform can carry its row-stat
+   pointers without `__device__` globals.
+
+5. The mask-aware visitor itself lives in
    `ggml/src/ggml-cuda/sm70-gqa/fattn-sm70-gqa-visitor.h` (a copy of CUTLASS
    `epilogue_visitor_with_softmax.h` with the mask add and the ragged-N clamp),
    so the rest of this tree stays close to upstream.

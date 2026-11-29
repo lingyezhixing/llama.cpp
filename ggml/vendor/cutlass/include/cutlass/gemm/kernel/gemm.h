@@ -50,6 +50,34 @@ namespace kernel {
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+namespace detail {
+
+// A transform is either self-contained (identity converters) or carries a
+// host-built Params payload that is turned into a device object in operator().
+template <typename Transform, typename = platform::void_t<>>
+struct transform_params {
+  using type = Transform;
+};
+
+template <typename Transform>
+struct transform_params<Transform, platform::void_t<typename Transform::Params>> {
+  using type = typename Transform::Params;
+};
+
+template <typename Transform>
+CUTLASS_DEVICE Transform make_transform(Transform const &t) {
+  return t;
+}
+
+template <typename Transform>
+CUTLASS_DEVICE Transform make_transform(typename Transform::Params const &p) {
+  return Transform(p);
+}
+
+}  // namespace detail
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
 template <
   typename Mma_,                  ///! Threadblock-scoped matrix multiply-accumulate 
   typename Epilogue_,             ///! Epilogue
@@ -88,6 +116,7 @@ struct Gemm {
     int const *gather_A_indices;
     int const *gather_B_indices;
     int const *scatter_D_indices;
+    typename detail::transform_params<typename Mma::TransformA>::type transform_A;
 
     //
     // Methods
@@ -264,7 +293,8 @@ struct Gemm {
     //
 
     // Construct thread-scoped matrix multiply
-    Mma mma(shared_storage.main_loop, thread_idx, warp_idx, lane_idx);
+    Mma mma(shared_storage.main_loop, thread_idx, warp_idx, lane_idx,
+            detail::make_transform<typename Mma::TransformA>(params.transform_A));
 
     typename Mma::FragmentC accumulators;
 

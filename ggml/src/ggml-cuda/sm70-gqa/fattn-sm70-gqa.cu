@@ -124,11 +124,13 @@ using PVIteratorB = typename PVDefaultMma::IteratorB;
 using PVSmemIteratorA = typename PVDefaultMma::SmemIteratorA;
 using PVSmemIteratorB = typename PVDefaultMma::SmemIteratorB;
 
-__device__ float const* g_row_max = nullptr;
-__device__ float const* g_row_inv_sum = nullptr;
-__device__ int g_rows = 0;
-
 struct ExpRowSumTransformA {
+  struct Params {
+    float const * row_max;
+    float const * row_inv_sum;
+    int rows;
+  };
+
   using InputFragment = typename PVIteratorA::Fragment;
   using OutputFragment = cutlass::Array<
       typename PVSmemIteratorA::Element, InputFragment::kElements>;
@@ -143,14 +145,14 @@ struct ExpRowSumTransformA {
   float row_inv_sum[kStridedIterations];
 
   CUTLASS_DEVICE
-  ExpRowSumTransformA() {
+  ExpRowSumTransformA(Params const & params) {
     auto thread_offset = ThreadMap::initial_offset(threadIdx.x);
 #pragma unroll
     for (int s = 0; s < kStridedIterations; ++s) {
       int row = blockIdx.x * PVThreadblockShape::kM
           + thread_offset.strided() + s * ThreadMap::Delta::kStrided;
-      row_max[s] = row < g_rows ? g_row_max[row] : 0.0f;
-      row_inv_sum[s] = row < g_rows ? g_row_inv_sum[row] : 0.0f;
+      row_max[s] = row < params.rows ? params.row_max[row] : 0.0f;
+      row_inv_sum[s] = row < params.rows ? params.row_inv_sum[row] : 0.0f;
     }
   }
 
@@ -224,7 +226,8 @@ struct PVLauncher {
   dim3 block;
   int smem_bytes;
 
-  PVLauncher(Element* scores, int scores_ld, Element* value, Element* output, int rows, int k, int v_ld = 256) {
+  PVLauncher(Element* scores, int scores_ld, Element* value, Element* output,
+             int rows, int k, int v_ld, ExpRowSumTransformA::Params const & transform) {
     cutlass::gemm::GemmCoord problem(rows, 256, k);
     PVSwizzle swizzle;
     auto tiled_shape = swizzle.get_tiled_shape(
@@ -241,6 +244,7 @@ struct PVLauncher {
         {output, PVLayout(256)},
         typename PVOutputOp::Params(1.0f, 0.0f),
         nullptr);
+    params.transform_A = transform;
     grid = swizzle.get_grid_shape(tiled_shape);
     block = dim3(PVKernel::kThreadCount, 1, 1);
     smem_bytes = int(sizeof(typename PVKernel::SharedStorage));
@@ -495,13 +499,6 @@ void fattn_sm70_gqa_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // aligned. Pad the last block to a 32-column multiple instead.
     ggml_cuda_pool_alloc<half>  vpad(pool);    vpad.alloc((size_t) kBlockN * 256);
 
-    int g_rows_host = rows;
-    check(cudaMemcpyToSymbolAsync(g_rows, &g_rows_host, sizeof(g_rows_host), 0, cudaMemcpyHostToDevice, stream), "set rows");
-    const float * gmax_ptr = qk_max.get();
-    check(cudaMemcpyToSymbolAsync(g_row_max, &gmax_ptr, sizeof(gmax_ptr), 0, cudaMemcpyHostToDevice, stream), "set max ptr");
-    const float * gsum_ptr = qk_sum.get();
-    check(cudaMemcpyToSymbolAsync(g_row_inv_sum, &gsum_ptr, sizeof(gsum_ptr), 0, cudaMemcpyHostToDevice, stream), "set inv sum ptr");
-
     const int64_t q_nb1 = Q->nb[1] / sizeof(float); // token stride
     const int64_t q_nb2 = Q->nb[2] / sizeof(float); // head stride
     const int64_t d_head  = dst->nb[1] / sizeof(float);
@@ -604,7 +601,8 @@ void fattn_sm70_gqa_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             const int pv_b_ld = (width_up != width) ? 256 : int(v_ld);
             PVLauncher pv((Element *) scores.get(), kScoresLd,
                           (Element *) pv_v,
-                          (Element *) partial.get(), rows_up, pv_k, pv_b_ld);
+                          (Element *) partial.get(), rows_up, pv_k, pv_b_ld,
+                          ExpRowSumTransformA::Params{qk_max.get(), qk_sum.get(), rows});
             pv.launch(stream);
 
             prepare_prefix_update<<<upd_blocks, threads, 0, stream>>>(
