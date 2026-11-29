@@ -2309,6 +2309,17 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
+    // Marks the mask as a plain causal mask whose query block is the suffix of
+    // K/V. Backends may then skip reading the all-zero prefix part. The caller
+    // must guarantee that every K/V column before the query block is visible
+    // for every query (no holes from partial removals or tree anchors).
+    GGML_API void ggml_flash_attn_ext_set_causal(
+            struct ggml_tensor * a,
+            bool                 causal);
+
+    GGML_API bool ggml_flash_attn_ext_get_causal(
+            const struct ggml_tensor * a);
+
     GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
