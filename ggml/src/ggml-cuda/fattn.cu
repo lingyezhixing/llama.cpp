@@ -5,6 +5,10 @@
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
 
+#if defined(GGML_CUDA_SM70_GQA)
+#include "sm70-gqa/fattn-sm70-gqa.cuh"
+#endif
+
 #if !defined(GGML_USE_MUSA)
 
 // one list per group of ncols1 queries: a column is selected if any query of the group can see it
@@ -617,10 +621,11 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
 
 // Best FlashAttention kernel for a specific GPU:
 enum best_fattn_kernel {
-    BEST_FATTN_KERNEL_NONE    =   0,
-    BEST_FATTN_KERNEL_TILE    = 200,
-    BEST_FATTN_KERNEL_VEC     = 100,
-    BEST_FATTN_KERNEL_MMA_F16 = 400,
+    BEST_FATTN_KERNEL_NONE      =   0,
+    BEST_FATTN_KERNEL_TILE      = 200,
+    BEST_FATTN_KERNEL_VEC       = 100,
+    BEST_FATTN_KERNEL_MMA_F16   = 400,
+    BEST_FATTN_KERNEL_SM70_GQA  = 500,
 };
 
 // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
@@ -771,6 +776,21 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
     }
 
+#if defined(GGML_CUDA_SM70_GQA)
+    if (volta_mma_available(cc) && fattn_sm70_gqa_enabled()) {
+        static const bool debug = getenv("LLAMA_SM70_GQA_DEBUG") != nullptr;
+        const bool supported = fattn_sm70_gqa_supported(dst, cc);
+        if (debug) {
+            fprintf(stderr, "sm70-gqa: route %s (D=%d n_q=%d n_kv=%d gqa=%d)\n",
+                    supported ? "taken" : "skipped",
+                    int(Q->ne[0]), int(Q->ne[1]), int(K->ne[1]), int(Q->ne[2] / K->ne[2]));
+        }
+        if (supported) {
+            return BEST_FATTN_KERNEL_SM70_GQA;
+        }
+    }
+#endif
+
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
@@ -890,6 +910,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
             need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
         } break;
+        case BEST_FATTN_KERNEL_SM70_GQA:
+            need_f16_K = K->type != GGML_TYPE_F16;
+            need_f16_V = true;
+            break;
         case BEST_FATTN_KERNEL_NONE:
             break;
     }
@@ -914,6 +938,13 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
+        case BEST_FATTN_KERNEL_SM70_GQA:
+#if defined(GGML_CUDA_SM70_GQA)
+            fattn_sm70_gqa_launch(ctx, dst);
+            break;
+#else
+            GGML_ABORT("fatal error");
+#endif
     }
 }
 

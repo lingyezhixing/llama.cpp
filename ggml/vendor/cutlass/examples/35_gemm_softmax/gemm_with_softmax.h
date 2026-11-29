@@ -49,7 +49,7 @@
 #include "cutlass/gemm/kernel/default_gemm.h"
 #include "cutlass/gemm/kernel/default_gemm_complex.h"
 #include "cutlass/gemm/device/default_gemm_configuration.h"
-#include "cutlass/epilogue/threadblock/epilogue_visitor_with_softmax.h"
+#include "fattn-sm70-gqa-visitor.h"
 #include "cutlass/epilogue/threadblock/epilogue_with_visitor.h"
 #include "cutlass/reduction/kernel/reduce_softmax_final.h"
 
@@ -312,7 +312,8 @@ template <
   int AlignmentSoftmax_ = 128 / cutlass::sizeof_bits<ElementC_>::value,
   typename ElementNorm_ = float,
   typename ElementSum_ = float,
-  typename ElementSoftmax_ = ElementC_
+  typename ElementSoftmax_ = ElementC_,
+  bool HasMask_ = false
 >
 class GemmSoftmax {
 public:
@@ -404,7 +405,9 @@ public:
     ElementNorm,
     ElementSum,
     ElementSoftmaxCompute,
-    EpilogueFunctorOp
+    EpilogueFunctorOp,
+    /*UseMasking=*/false,
+    HasMask_
   >;
 
   /// Epilogue
@@ -470,7 +473,8 @@ public:
       int64_t batch_stride_D_ = 0,
       int64_t batch_stride_Max_ = 0,
       int64_t batch_stride_Sum_ = 0,
-      int64_t batch_stride_Softmax_ = 0
+      int64_t batch_stride_Softmax_ = 0,
+      typename EpilogueVisitor::FattnSm70GqaMask mask_ = typename EpilogueVisitor::FattnSm70GqaMask{}
     ):
       gemm(
         cutlass::gemm::GemmUniversalMode::kBatched,
@@ -489,7 +493,8 @@ public:
           batch_stride_C_,
           batch_stride_D_,
           batch_stride_Max_,
-          batch_stride_Sum_
+          batch_stride_Sum_,
+          mask_
         )
       ),
       reduction(
@@ -581,11 +586,12 @@ public:
     cudaError_t result;
 
     if (gemm_smem_size >= (48 << 10)) {
-      result = cudaFuncSetAttribute(cutlass::Kernel<GemmKernel>,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    gemm_smem_size);
+      static const cudaError_t attr_result = cudaFuncSetAttribute(
+          cutlass::Kernel<GemmKernel>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize,
+          gemm_smem_size);
 
-      if (result != cudaSuccess) {
+      if (attr_result != cudaSuccess) {
         return Status::kErrorInternal;
       }
     }
@@ -623,29 +629,9 @@ public:
       return cutlass::Status::kErrorInternal;
     }
 
-    //
-    // Launch the SoftmaxApplyKernel
-    //
-
-    dim3 apply_block(SoftmaxApplyKernel::ApplyShape::kColumn, SoftmaxApplyKernel::ApplyShape::kRow);
-
-    int threadblock_rows = SoftmaxApplyKernel::ApplyShape::kRow;
-    int threadblock_columns = SoftmaxApplyKernel::ApplyShape::kColumn * SoftmaxApplyKernel::kAlignment;
-
-    dim3 apply_grid(
-      (params_.softmax.args.extent.row() + threadblock_rows - 1) / threadblock_rows,
-      (params_.softmax.args.extent.column() + threadblock_columns - 1) / threadblock_columns,
-      params_.softmax.args.batch_count);
-
-    Kernel<SoftmaxApplyKernel><<<
-      apply_grid, apply_block, sizeof(typename SoftmaxApplyKernel::SharedStorage), stream
-    >>>(params_.softmax);
-
-    result = cudaGetLastError();
-
-    if (result != cudaSuccess) {
-      return cutlass::Status::kErrorInternal;
-    }
+    // The SM70 GQA kernel consumes logits in the PV mainloop, so it stops
+    // after GEMM + final row-stat reduction. Materializing a second global
+    // probability matrix would erase the bandwidth win.
 
     return cutlass::Status::kSuccess;
   }

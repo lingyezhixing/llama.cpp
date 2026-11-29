@@ -131,6 +131,26 @@ if (CUDAToolkit_FOUND)
 
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
 
+    # CUTLASS-based SM70 GQA attention. The file lives in a subdirectory so
+    # the HIP/MUSA builds, which glob ../ggml-cuda/*.cu, never compile it.
+    if (GGML_CUDA_SM70_GQA)
+        target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_SM70_GQA)
+        target_include_directories(ggml-cuda PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/sm70-gqa
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../vendor/cutlass/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../vendor/cutlass/examples/35_gemm_softmax)
+        target_sources(ggml-cuda PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/sm70-gqa/fattn-sm70-gqa.cu)
+        if (MSVC)
+            # MSVC reports __cplusplus as 199711L without this, and CUTLASS
+            # gates C++17 helpers (cutlass::platform::is_unsigned_v) on 201703L.
+            set_source_files_properties(
+                ${CMAKE_CURRENT_SOURCE_DIR}/sm70-gqa/fattn-sm70-gqa.cu
+                PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:__cplusplus>")
+        endif()
+    endif()
+
     if (GGML_CUDA_GRAPHS)
         add_compile_definitions(GGML_CUDA_USE_GRAPHS)
     endif()

@@ -1,0 +1,620 @@
+#include "common.cuh"
+#include "fattn-sm70-gqa.cuh"
+#include "fattn-common.cuh"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+
+#include "cutlass/cutlass.h"
+#include "cutlass/device_kernel.h"
+#include "cutlass/epilogue/thread/linear_combination.h"
+#include "cutlass/gemm/kernel/default_gemm.h"
+#include "cutlass/gemm/kernel/gemm.h"
+#include "cutlass/gemm/threadblock/mma_pipelined.h"
+#include "cutlass/layout/matrix.h"
+#include "cutlass/numeric_conversion.h"
+#include "gemm_with_softmax.h"
+
+namespace {
+
+using Element = cutlass::half_t;
+
+#ifndef QK_TB_M
+#define QK_TB_M 128
+#endif
+#ifndef QK_TB_N
+#define QK_TB_N 512
+#endif
+#ifndef QK_WARP_M
+#define QK_WARP_M 64
+#endif
+#ifndef QK_WARP_N
+#define QK_WARP_N 128
+#endif
+
+using QKLayoutA = cutlass::layout::RowMajor;
+using QKLayoutB = cutlass::layout::ColumnMajor;
+using QKThreadblockShape = cutlass::gemm::GemmShape<QK_TB_M, QK_TB_N, 32>;
+using QKWarpShape = cutlass::gemm::GemmShape<QK_WARP_M, QK_WARP_N, 32>;
+using QKInstructionShape = cutlass::gemm::GemmShape<8, 8, 4>;
+using QKOutputOp = cutlass::epilogue::thread::LinearCombination<
+    Element, 8, Element, Element, cutlass::epilogue::thread::ScaleType::OnlyAlphaScaling>;
+// HasMask is a compile-time switch: the mask code costs ~36% of the QK even
+// when the pointer is null, so prefix blocks use the unmasked variant.
+template <bool HasMask>
+using QKGemmT = cutlass::GemmSoftmax<
+    Element,
+    QKLayoutA,
+    Element,
+    QKLayoutB,
+    Element,
+    Element,
+    cutlass::arch::OpClassTensorOp,
+    cutlass::arch::Sm70,
+    QKThreadblockShape,
+    QKWarpShape,
+    QKInstructionShape,
+    QKOutputOp,
+    2,
+    cutlass::MatrixShape<1, 1024>,
+    /*AlignmentA=*/8,
+    /*AlignmentB=*/8,
+    /*AlignmentSoftmax=*/8,
+    /*ElementNorm=*/float,
+    /*ElementSum=*/float,
+    /*ElementSoftmax=*/Element,
+    HasMask>;
+
+using QKGemm       = QKGemmT<false>;
+using QKGemmMasked = QKGemmT<true>;
+
+#ifndef PV_TB_M
+#define PV_TB_M 64
+#endif
+#ifndef PV_TB_N
+#define PV_TB_N 256
+#endif
+#ifndef PV_WARP_M
+#define PV_WARP_M 32
+#endif
+#ifndef PV_WARP_N
+#define PV_WARP_N 64
+#endif
+
+using PVLayout = cutlass::layout::RowMajor;
+using PVAccumulator = Element;
+using PVThreadblockShape = cutlass::gemm::GemmShape<PV_TB_M, PV_TB_N, 32>;
+using PVWarpShape = cutlass::gemm::GemmShape<PV_WARP_M, PV_WARP_N, 32>;
+using PVInstructionShape = cutlass::gemm::GemmShape<8, 8, 4>;
+using PVSwizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>;
+using PVOutputOp = cutlass::epilogue::thread::LinearCombination<
+    Element, 8, PVAccumulator, float, cutlass::epilogue::thread::ScaleType::OnlyAlphaScaling>;
+
+constexpr int kPVAlignment = 8;
+
+using PVDefaultKernel = typename cutlass::gemm::kernel::DefaultGemm<
+    Element,
+    PVLayout,
+    kPVAlignment,
+    Element,
+    PVLayout,
+    kPVAlignment,
+    Element,
+    PVLayout,
+    PVAccumulator,
+    cutlass::arch::OpClassTensorOp,
+    cutlass::arch::Sm70,
+    PVThreadblockShape,
+    PVWarpShape,
+    PVInstructionShape,
+    PVOutputOp,
+    PVSwizzle,
+    2,
+    false,
+    cutlass::arch::OpMultiplyAdd>::GemmKernel;
+
+using PVDefaultMma = typename PVDefaultKernel::Mma;
+using PVIteratorA = typename PVDefaultMma::IteratorA;
+using PVIteratorB = typename PVDefaultMma::IteratorB;
+using PVSmemIteratorA = typename PVDefaultMma::SmemIteratorA;
+using PVSmemIteratorB = typename PVDefaultMma::SmemIteratorB;
+
+__device__ float const* g_row_max = nullptr;
+__device__ float const* g_row_inv_sum = nullptr;
+__device__ int g_rows = 0;
+
+struct ExpRowSumTransformA {
+  using InputFragment = typename PVIteratorA::Fragment;
+  using OutputFragment = cutlass::Array<
+      typename PVSmemIteratorA::Element, InputFragment::kElements>;
+  using ThreadMap = typename PVIteratorA::ThreadMap;
+  static constexpr int kAccessesPerVector =
+      PVIteratorA::UnderlyingIterator::kAccessesPerVector;
+  static constexpr int kContiguousIterations =
+      ThreadMap::Iterations::kContiguous;
+  static constexpr int kStridedIterations = ThreadMap::Iterations::kStrided;
+
+  float row_max[kStridedIterations];
+  float row_inv_sum[kStridedIterations];
+
+  CUTLASS_DEVICE
+  ExpRowSumTransformA() {
+    auto thread_offset = ThreadMap::initial_offset(threadIdx.x);
+#pragma unroll
+    for (int s = 0; s < kStridedIterations; ++s) {
+      int row = blockIdx.x * PVThreadblockShape::kM
+          + thread_offset.strided() + s * ThreadMap::Delta::kStrided;
+      row_max[s] = row < g_rows ? g_row_max[row] : 0.0f;
+      row_inv_sum[s] = row < g_rows ? g_row_inv_sum[row] : 0.0f;
+    }
+  }
+
+  CUTLASS_DEVICE
+  OutputFragment operator()(InputFragment const& input) {
+    OutputFragment output;
+    constexpr float kLog2E = 1.4426950408889634f;
+    constexpr int kElementsPerAccess = PVIteratorA::AccessType::kElements;
+    auto const* input_access =
+        reinterpret_cast<typename PVIteratorA::AccessType const*>(&input);
+    auto* output_access =
+        reinterpret_cast<typename PVIteratorA::AccessType*>(&output);
+#pragma unroll
+    for (int s = 0; s < kStridedIterations; ++s) {
+#pragma unroll
+      for (int c = 0; c < kContiguousIterations; ++c) {
+#pragma unroll
+        for (int v = 0; v < kAccessesPerVector; ++v) {
+          int index = v + kAccessesPerVector * (c + s * kContiguousIterations);
+          typename PVIteratorA::AccessType transformed;
+#pragma unroll
+          for (int e = 0; e < kElementsPerAccess; ++e) {
+            float value = static_cast<float>(input_access[index][e]);
+            float weight = 0.0f;
+            if (row_max[s] > -1.0e30f && isfinite(row_inv_sum[s])) {
+              weight = exp2f((value - row_max[s]) * kLog2E) * row_inv_sum[s];
+            }
+            transformed[e] = Element(weight);
+          }
+          output_access[index] = transformed;
+        }
+      }
+    }
+    return output;
+  }
+};
+
+using PVTransformB = cutlass::NumericArrayConverter<
+    typename PVSmemIteratorB::Element,
+    typename PVIteratorB::Element,
+    PVIteratorB::Fragment::kElements>;
+using PVMma = cutlass::gemm::threadblock::MmaPipelined<
+    typename PVDefaultMma::Shape,
+    PVIteratorA,
+    PVSmemIteratorA,
+    PVIteratorB,
+    PVSmemIteratorB,
+    PVAccumulator,
+    PVLayout,
+    typename PVDefaultMma::Policy,
+    ExpRowSumTransformA,
+    PVTransformB>;
+using PVKernel = cutlass::gemm::kernel::Gemm<
+    PVMma, typename PVDefaultKernel::Epilogue, PVSwizzle, false>;
+
+void check(cudaError_t result, char const* operation) {
+  if (result != cudaSuccess) {
+    GGML_ABORT("fattn-sm70-gqa: %s: %s", operation, cudaGetErrorString(result));
+  }
+}
+
+void check(cutlass::Status status, char const* operation) {
+  if (status != cutlass::Status::kSuccess) {
+    GGML_ABORT("fattn-sm70-gqa: %s: CUTLASS status %d", operation, int(status));
+  }
+}
+
+struct PVLauncher {
+  typename PVKernel::Params params;
+  dim3 grid;
+  dim3 block;
+  int smem_bytes;
+
+  PVLauncher(Element* scores, int scores_ld, Element* value, Element* output, int rows, int k, int v_ld = 256) {
+    cutlass::gemm::GemmCoord problem(rows, 256, k);
+    PVSwizzle swizzle;
+    auto tiled_shape = swizzle.get_tiled_shape(
+        problem,
+        {PVThreadblockShape::kM, PVThreadblockShape::kN,
+         PVThreadblockShape::kK},
+        1);
+    params = typename PVKernel::Params(
+        problem,
+        tiled_shape,
+        {scores, PVLayout(scores_ld)},
+        {value, PVLayout(v_ld)},
+        {output, PVLayout(256)},
+        {output, PVLayout(256)},
+        typename PVOutputOp::Params(1.0f, 0.0f),
+        nullptr);
+    grid = swizzle.get_grid_shape(tiled_shape);
+    block = dim3(PVKernel::kThreadCount, 1, 1);
+    smem_bytes = int(sizeof(typename PVKernel::SharedStorage));
+    if (smem_bytes >= 48 * 1024) {
+      static const cudaError_t attr_result = cudaFuncSetAttribute(
+          cutlass::Kernel<PVKernel>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize,
+          smem_bytes);
+      check(attr_result, "set PV dynamic shared memory");
+    }
+  }
+
+  void launch(cudaStream_t stream) const {
+    cutlass::Kernel<PVKernel><<<grid, block, smem_bytes, stream>>>(params);
+  }
+};
+
+}  // namespace
+
+bool fattn_sm70_gqa_enabled() {
+    static const bool enabled = []() {
+        const char * env = getenv("LLAMA_SM70_GQA");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+namespace {
+
+constexpr int kBlockN = 8192;
+
+__global__ void pack_q_kernel(
+        const float * __restrict__ q,
+        half        * __restrict__ q16,
+        const int64_t q_nb1, const int64_t q_nb2,
+        const int head0, const int rows, const int heads_per_group) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * 256) {
+        return;
+    }
+    const int row = idx / 256;
+    const int d   = idx - row * 256;
+    const int t   = row / heads_per_group;
+    const int h   = row - t * heads_per_group;
+    q16[idx] = __float2half_rn(q[t * q_nb1 + (head0 + h) * q_nb2 + d]);
+}
+
+__global__ void prepare_prefix_update(
+        float const * __restrict__ block_max,
+        float const * __restrict__ block_inv_sum,
+        float       * __restrict__ prefix_max,
+        float       * __restrict__ prefix_sum,
+        float       * __restrict__ old_scales,
+        float       * __restrict__ block_scales,
+        int rows, bool initialize) {
+    int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) {
+        return;
+    }
+    constexpr float kLog2E = 1.4426950408889634f;
+    float next_max = block_max[row];
+    float inv_sum = block_inv_sum[row];
+    float next_mass = (isfinite(inv_sum) && inv_sum > 0.0f) ? 1.0f / inv_sum : 0.0f;
+    if (initialize) {
+        old_scales[row] = 0.0f;
+        block_scales[row] = next_mass;
+        prefix_max[row] = next_max;
+        prefix_sum[row] = next_mass;
+        return;
+    }
+    float old_max = prefix_max[row];
+    float global_max = fmaxf(old_max, next_max);
+    float old_scale = isfinite(old_max) ? exp2f((old_max - global_max) * kLog2E) : 0.0f;
+    float block_scale = next_mass * (isfinite(next_max) ? exp2f((next_max - global_max) * kLog2E) : 0.0f);
+    old_scales[row] = old_scale;
+    block_scales[row] = block_scale;
+    prefix_max[row] = global_max;
+    prefix_sum[row] = prefix_sum[row] * old_scale + block_scale;
+}
+
+__global__ void apply_prefix_update_half2(
+        half const * __restrict__ block_output,
+        float      * __restrict__ prefix_accumulator,
+        float const* __restrict__ old_scales,
+        float const* __restrict__ block_scales,
+        int rows, bool initialize) {
+    int pair = blockIdx.x * blockDim.x + threadIdx.x;
+    constexpr int kPairsPerRow = 128;
+    if (pair >= rows * kPairsPerRow) {
+        return;
+    }
+    int row = pair / kPairsPerRow;
+    auto const * block2 = reinterpret_cast<half2 const *>(block_output);
+    auto       * accum2 = reinterpret_cast<float2 *>(prefix_accumulator);
+    float2 block_value = __half22float2(block2[pair]);
+    float2 old_value = initialize ? make_float2(0.0f, 0.0f) : accum2[pair];
+    float old_scale = old_scales[row];
+    float block_scale = block_scales[row];
+    accum2[pair] = make_float2(
+        fmaf(old_value.x, old_scale, block_value.x * block_scale),
+        fmaf(old_value.y, old_scale, block_value.y * block_scale));
+}
+
+__global__ void fill_scores_pad_kernel(
+        half * __restrict__ scores, int ld, int rows, int col0, int col1) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = col1 - col0;
+    if (idx >= rows * n) {
+        return;
+    }
+    const int row = idx / n;
+    const int col = col0 + idx - row * n;
+    scores[(int64_t) row * ld + col] = __float2half(-INFINITY);
+}
+
+__global__ void copy_v_pad_kernel(
+        const half * __restrict__ v, int v_ld, int width, int width_up,
+        half * __restrict__ out) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= width_up * 256) {
+        return;
+    }
+    const int row = idx / 256;
+    const int d = idx - row * 256;
+    out[idx] = row < width ? v[(int64_t) row * v_ld + d] : __float2half(0.0f);
+}
+
+__global__ void finalize_scatter_kernel(
+        float const * __restrict__ acc,
+        float const * __restrict__ sum,
+        float       * __restrict__ dst,
+        const int rows, const int head0, const int heads_per_group,
+        const int64_t dst_head_stride, const int64_t dst_token_stride) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * 256) {
+        return;
+    }
+    const int row = idx / 256;
+    const int d   = idx - row * 256;
+    const int t   = row / heads_per_group;
+    const int h   = row - t * heads_per_group;
+    const float inv = sum[row] > 0.0f ? 1.0f / sum[row] : 0.0f;
+    dst[t * dst_token_stride + (head0 + h) * dst_head_stride + d] = acc[idx] * inv;
+}
+
+}  // namespace
+
+bool fattn_sm70_gqa_supported(const ggml_tensor * dst, int cc) {
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    if (!Q || !K || !V || !mask) {
+        return false;
+    }
+    if (dst->src[4] != nullptr || dst->src[5] != nullptr) {
+        return false;
+    }
+    if (mask->type != GGML_TYPE_F16) {
+        return false;
+    }
+
+    float max_bias = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    fattn_sm70_gqa_route r = {};
+    r.cc  = cc;
+    r.dkq = int(K->ne[0]);
+    r.dv  = int(V->ne[0]);
+    r.n_q = Q->ne[1];
+    r.n_kv = K->ne[1];
+    r.n_seq = int(Q->ne[3]);
+    r.gqa_ratio = int(Q->ne[2] / K->ne[2]);
+    r.has_mask = true;
+    r.mask_n_kv = mask->ne[0];
+    r.mask_n_q = mask->ne[1];
+    r.mask_n_head = mask->ne[2];
+    r.mask_n_batch = mask->ne[3];
+    r.has_sinks = false;
+    r.has_kv_rows = false;
+    r.has_alibi = max_bias != 0.0f;
+    r.logit_softcap = logit_softcap;
+    r.q_f32 = Q->type == GGML_TYPE_F32 && Q->nb[0] == sizeof(float);
+    r.k_f16 = K->type == GGML_TYPE_F16;
+    r.v_f16_ok = V->type == GGML_TYPE_F16 ||
+        (ggml_get_to_fp16_cuda(V->type) != nullptr && ggml_is_contiguously_allocated(V));
+    r.k_col_stride = int(K->nb[0] / sizeof(half));
+    r.v_col_stride = int(V->nb[0] / ggml_type_size(V->type) * ggml_blck_size(V->type));
+    r.k_row_stride = int(K->nb[1] / sizeof(half));
+    r.v_row_stride = int(V->nb[1] / ggml_type_size(V->type) * ggml_blck_size(V->type));
+
+    return fattn_sm70_gqa_accepts(r);
+}
+
+void fattn_sm70_gqa_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    const int64_t n_q = Q->ne[1];
+    const int64_t n_kv = K->ne[1];
+    const int64_t n_head = Q->ne[2];
+    const int64_t n_kv_head = K->ne[2];
+    const int gqa = int(n_head / n_kv_head);
+
+    const bool causal = ggml_flash_attn_ext_get_causal(dst);
+    const int rows = int(n_q * gqa);
+    const int rows_up = (rows + 127) & ~127;
+    const int blocks = int((n_kv + kBlockN - 1) / kBlockN);
+    // The softmax stats are written per QK threadblock column tile, not per
+    // 1024-wide softmax slab (the epilogue uses blockIdx.y * M).
+    const int qk_tiles = (kBlockN + int(QKThreadblockShape::kN) - 1) / int(QKThreadblockShape::kN);
+
+    float scale = 0.0f;
+    memcpy(&scale, dst->op_params, sizeof(scale));
+
+    cudaStream_t stream = ctx.stream();
+
+    const ggml_cuda_flash_attn_ext_f16_extra_data f16 =
+        ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, false, true);
+
+    const half * K16 = (const half *) K->data;
+    half * V16 = V->type == GGML_TYPE_F16 ? (half *) V->data : (half *) f16.V;
+    if (V->type != GGML_TYPE_F16) {
+        to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
+        GGML_ASSERT(to_fp16 != nullptr && V16 != nullptr);
+        to_fp16(V->data, V16, ggml_nelements(V), stream);
+    }
+    // Per-head bases and row strides in elements. The KV cache is token-major
+    // with all heads inside one token row, so nb[2] < nb[1] is normal.
+    const int64_t k_ld = K->nb[1] / sizeof(half);
+    const int64_t k_head_stride = K->nb[2] / sizeof(half);
+    const int64_t v_ld = V->nb[1] / ggml_type_size(V->type) * ggml_blck_size(V->type);
+    const int64_t v_head_stride = V->nb[2] / ggml_type_size(V->type) * ggml_blck_size(V->type);
+
+    ggml_cuda_pool & pool = ctx.pool();
+    ggml_cuda_pool_alloc<half>  q16(pool);     q16.alloc((size_t) rows_up * 256);
+    ggml_cuda_pool_alloc<half>  scores(pool);  scores.alloc((size_t) rows_up * kBlockN);
+    ggml_cuda_pool_alloc<float> qk_max(pool);  qk_max.alloc((size_t) qk_tiles * rows_up);
+    ggml_cuda_pool_alloc<float> qk_sum(pool);  qk_sum.alloc((size_t) qk_tiles * rows_up);
+    ggml_cuda_pool_alloc<half>  partial(pool); partial.alloc((size_t) rows_up * 256);
+    ggml_cuda_pool_alloc<float> acc(pool);     acc.alloc((size_t) rows_up * 256);
+    ggml_cuda_pool_alloc<float> pmax(pool);    pmax.alloc(rows_up);
+    ggml_cuda_pool_alloc<float> psum(pool);    psum.alloc(rows_up);
+    ggml_cuda_pool_alloc<float> oscale(pool);  oscale.alloc(rows_up);
+    ggml_cuda_pool_alloc<float> bscale(pool);  bscale.alloc(rows_up);
+    // CUTLASS's K residue path reads at k = K % 32, which is not 16-byte
+    // aligned. Pad the last block to a 32-column multiple instead.
+    ggml_cuda_pool_alloc<half>  vpad(pool);    vpad.alloc((size_t) kBlockN * 256);
+
+    int g_rows_host = rows;
+    check(cudaMemcpyToSymbolAsync(g_rows, &g_rows_host, sizeof(g_rows_host), 0, cudaMemcpyHostToDevice, stream), "set rows");
+    const float * gmax_ptr = qk_max.get();
+    check(cudaMemcpyToSymbolAsync(g_row_max, &gmax_ptr, sizeof(gmax_ptr), 0, cudaMemcpyHostToDevice, stream), "set max ptr");
+    const float * gsum_ptr = qk_sum.get();
+    check(cudaMemcpyToSymbolAsync(g_row_inv_sum, &gsum_ptr, sizeof(gsum_ptr), 0, cudaMemcpyHostToDevice, stream), "set inv sum ptr");
+
+    const int64_t q_nb1 = Q->nb[1] / sizeof(float); // token stride
+    const int64_t q_nb2 = Q->nb[2] / sizeof(float); // head stride
+    const int64_t d_head  = dst->nb[1] / sizeof(float);
+    const int64_t d_token = dst->nb[2] / sizeof(float);
+
+    const int threads = 256;
+    const int pack_blocks = (rows * 256 + threads - 1) / threads;
+    const int upd_blocks  = (rows + threads - 1) / threads;
+    const int pair_blocks = (rows * 128 + threads - 1) / threads;
+    const int kv_blocks   = (int(n_kv) * 256 + threads - 1) / threads;
+    const int64_t q_start = n_kv - n_q;
+
+    for (int kvh = 0; kvh < n_kv_head; ++kvh) {
+        const int head0 = kvh * gqa;
+        const half * K_head = K16 + kvh * k_head_stride;
+        half * V_head = V16 + kvh * v_head_stride;
+
+        pack_q_kernel<<<pack_blocks, threads, 0, stream>>>(
+            (const float *) Q->data, q16.get(), q_nb1, q_nb2, head0, rows, gqa);
+
+        const Element * qk_b = (const Element *) K_head;
+        const int qk_b_ld = int(k_ld);
+        check(cudaMemsetAsync(q16.get() + (size_t) rows * 256, 0,
+                              (size_t) (rows_up - rows) * 256 * sizeof(half), stream), "zero q pad");
+
+        for (int block = 0; block < blocks; ++block) {
+            const int begin = block * kBlockN;
+            const int width = int(std::min<int64_t>(kBlockN, n_kv - begin));
+
+            // A causal prefill has a fully visible prefix: skip the all-zero
+            // mask for blocks that end before the first query position.
+            const bool prefix_visible = causal && q_start > 0 && begin + width <= q_start;
+
+            typename QKGemmMasked::EpilogueVisitor::FattnSm70GqaMask m;
+            m.ptr = prefix_visible ? nullptr : (const cutlass::half_t *) mask->data;
+            m.row_stride = mask->nb[1] / sizeof(half);
+            m.n_q = int(n_q);
+            m.heads_per_group = gqa;
+            m.kv_base = begin;
+            m.aligned16 = (mask->nb[1] % 16 == 0) &&
+                          (reinterpret_cast<uintptr_t>(mask->data) % 16 == 0) &&
+                          ((begin * sizeof(half)) % 16 == 0);
+
+            // Fixed aligned LD: ragged widths (kv=17/113) must not change the
+            // row stride, CUTLASS vector loads require 8-element alignment.
+            constexpr int kScoresLd = kBlockN;
+            // The masked visitor also carries the ragged-N clamp; the unmasked
+            // one is only safe for full, 8-aligned column counts.
+            const bool use_masked_qk = m.ptr != nullptr || (width % 8) != 0;
+            if (use_masked_qk) {
+                QKGemmMasked qk;
+                typename QKGemmMasked::Arguments args(
+                    {rows_up, width, 256},
+                    1,
+                    {(Element *) q16.get(), QKLayoutA(256)},
+                    {(Element *) qk_b + (int64_t) begin * qk_b_ld, QKLayoutB(qk_b_ld)},
+                    {(Element *) scores.get(), typename QKGemmMasked::LayoutC(kScoresLd)},
+                    {(Element *) scores.get(), typename QKGemmMasked::LayoutC(kScoresLd)},
+                    {Element(scale), Element(0.0f)},
+                    {qk_max.get(), typename QKGemmMasked::LayoutN(rows_up)},
+                    {qk_sum.get(), typename QKGemmMasked::LayoutS(rows_up)},
+                    {(Element *) scores.get(), typename QKGemmMasked::LayoutSoft(kScoresLd)},
+                    0, 0, 0, 0, 0, 0, 0, m);
+                check(qk.initialize(args), "qk initialize");
+                check(qk(stream), "qk run");
+            } else {
+                QKGemm qk;
+                typename QKGemm::Arguments args(
+                    {rows_up, width, 256},
+                    1,
+                    {(Element *) q16.get(), QKLayoutA(256)},
+                    {(Element *) qk_b + (int64_t) begin * qk_b_ld, QKLayoutB(qk_b_ld)},
+                    {(Element *) scores.get(), typename QKGemm::LayoutC(kScoresLd)},
+                    {(Element *) scores.get(), typename QKGemm::LayoutC(kScoresLd)},
+                    {Element(scale), Element(0.0f)},
+                    {qk_max.get(), typename QKGemm::LayoutN(rows_up)},
+                    {qk_sum.get(), typename QKGemm::LayoutS(rows_up)},
+                    {(Element *) scores.get(), typename QKGemm::LayoutSoft(kScoresLd)},
+                    0, 0, 0, 0, 0, 0, 0,
+                    typename QKGemm::EpilogueVisitor::FattnSm70GqaMask{});
+                check(qk.initialize(args), "qk initialize");
+                check(qk(stream), "qk run");
+            }
+
+            const half * pv_v = V_head + (int64_t) begin * v_ld;
+            int pv_k = width;
+            const int width_up = (width + 31) & ~31;
+            if (width_up != width) {
+                const int pad_threads = 256;
+                const int pad_blocks = (rows_up * (width_up - width) + pad_threads - 1) / pad_threads;
+                fill_scores_pad_kernel<<<pad_blocks, pad_threads, 0, stream>>>(
+                    scores.get(), kScoresLd, rows_up, width, width_up);
+                const int v_blocks = (width_up * 256 + pad_threads - 1) / pad_threads;
+                copy_v_pad_kernel<<<v_blocks, pad_threads, 0, stream>>>(
+                    pv_v, int(v_ld), width, width_up, vpad.get());
+                pv_v = vpad.get();
+                pv_k = width_up;
+            }
+
+            const int pv_b_ld = (width_up != width) ? 256 : int(v_ld);
+            PVLauncher pv((Element *) scores.get(), kScoresLd,
+                          (Element *) pv_v,
+                          (Element *) partial.get(), rows_up, pv_k, pv_b_ld);
+            pv.launch(stream);
+
+            prepare_prefix_update<<<upd_blocks, threads, 0, stream>>>(
+                qk_max.get(), qk_sum.get(), pmax.get(), psum.get(),
+                oscale.get(), bscale.get(), rows, block == 0);
+            apply_prefix_update_half2<<<pair_blocks, threads, 0, stream>>>(
+                (const half *) partial.get(), acc.get(), oscale.get(), bscale.get(), rows, block == 0);
+        }
+
+        finalize_scatter_kernel<<<pack_blocks, threads, 0, stream>>>(
+            acc.get(), psum.get(), (float *) dst->data, rows, head0, gqa, d_head, d_token);
+    }
+}

@@ -12047,9 +12047,36 @@ static const ggml_type other_types[] = {
 #endif
 
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
+// SM70 GQA-packed route cases. Gated by env so CI does not pay for the slow
+// CPU references.
+static void add_sm70_gqa_cases(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  1024, 256,  true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16 ));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  1024, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16 ));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  17,   256,  true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16 ));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  113,  256,  true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16 ));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  1025, 256,  true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16 ));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  1024, 257,  true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16 ));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  2048, 256,  true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16 ));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  1024, 256,  true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  1024, 256,  true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16 , {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  1024, 2,    true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16 ));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  1024, 256,  true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16 , {0, 1, 2, 3}, true, false, 0, 0, 2));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  1024, 256,  false,false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16 ));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  17,   256,  true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16 , {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  113,  256,  true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16 , {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  8191, 256,  true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16 , {0, 2, 1, 3}));
+}
+
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
+
+    // A 70-only build lacks device code for some generic FA cases, so this
+    // switch runs just the port's cases instead of aborting mid-suite.
+    if (getenv("GGML_TEST_SM70_ONLY") != nullptr) {
+        add_sm70_gqa_cases(test_cases);
+        return test_cases;
+    }
 
     // unary ops
     test_cases.emplace_back(new test_unary_softplus_neg());
@@ -15538,6 +15565,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
         }
+    }
+
+    if (getenv("GGML_TEST_SM70_GQA") != nullptr) {
+        add_sm70_gqa_cases(test_cases);
     }
 
     return test_cases;
