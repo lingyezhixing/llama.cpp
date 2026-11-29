@@ -346,3 +346,54 @@ Measurement note: two 27B benchmark processes must never run on one GPU. Each mo
 20.46 GiB, so two do not fit on the 32GB V100; even if they did, bandwidth and clock
 contention would invalidate the result. Run one process, confirm `nvidia-smi` shows 0 MiB
 on the V100 after it exits, then start the next.
+
+## SM70 GQA-packed attention port (2026-11-29, opt-in)
+
+`LLAMA_SM70_GQA=1` routes D256/GQA6 prefill (Q>=256, single sequence, causal or
+arbitrary `mask->ne[2]==1`) to the ported 1CatAI-style GQA kernel. FATTN stays
+the fallback. Measured on the V100 with `-ngl 99 -fa on -ctv q8_0 -b 4096 -ub 1024
+-n 0 -p 1024 -d <depth>` and `GGML_CUDA_GDN_REPLAY=1`:
+
+| point | FATTN t/s | GQA t/s | delta |
+|---|---:|---:|---:|
+| pp1024 @ d16K | 920.13 | 912.41 | -0.8% |
+| pp1024 @ d32K | 757.44 | 777.57 | +2.7% |
+| pp1024 @ d64K | 572.57 | 667.64 | +16.6% |
+| pp1024 @ d184K | 299.32 | 388.43 | +29.8% |
+
+Attention-only throughput at 184K, from a NOOP run as the baseline: FATTN about
+31 TF/s, GQA about 45 TF/s. The 64K decomposition gives QK 307 ms and PV 230 ms
+per 1024-token prefill; the reference screen harness at the same shape is
+QK 274 ms + PV 261 ms.
+
+What made the difference, in order:
+
+- The QK epilogue visitor lost 36% when the mask code was compiled in, even
+  with a null mask pointer. Two compile-time visitor variants (unmasked for
+  prefix blocks, masked for the current block) fixed it.
+- Causal prefill skips the all-zero prefix mask (`ggml_flash_attn_ext_set_causal`).
+- Mask loads are 16-byte vectorized when the row is aligned.
+- `cudaFuncSetAttribute` is cached instead of called per block.
+
+A per-head K repack was tried and removed: it was neutral at 64K and the copy
+cost outweighs the locality gain.
+
+Correctness: `test-backend-ops -o FLASH_ATTN_EXT` passes 15/15 opt-in D256/GQA6
+cases (kv 17/113/8191, nb 257, F16/q8_0 V, permuted K/V), and the route unit
+test passes 24/24. PPL at `-c 512` is
+4.3578 for both arms, but the perplexity tool issues n_q=128 calls, so that
+number does not exercise the route yet. A route-active quality gate is pending.
+
+Precision follows the 1CatAI 60.8T production path: FP16 scores, FP16 PV
+accumulator, FP16 block partial, F32 cross-block state, and an F32 final write
+(the reference stops at F16). A b32 variant (F32 PV/partial) was measured and
+removed: it matched FATTN on an 8K+128-token sample but cost 1.2% at 8K and
+4.3% at 64K, and the F16 path already matches the field-tested 1CatAI envelope.
+
+Open gaps: KV heads run sequentially (the spike measured 2.0x for 2 heads and
+2.4-2.6x for 4); block size is 8192 (32768 is 8% faster in the harness);
+concurrency is the main remaining lever toward the 70T target. The
+`__device__` row-stat globals in the PV transform must move into the launch
+parameters before any concurrent-head scheme. The causal-prefix skip assumes a
+fully visible KV prefix (see the `ggml_flash_attn_ext_set_causal` comment);
+producer-side ownership is still open.
