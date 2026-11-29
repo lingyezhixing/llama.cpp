@@ -377,6 +377,9 @@ llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 
+llama_build_and_test(test-fattn-route.cpp LABEL behavior LINK ggml)
+target_include_directories(test-fattn-route PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda/sm70-gqa)
+
 if (BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
     target_compile_definitions(test-llama-mmap PRIVATE LLAMA_BUILD)
