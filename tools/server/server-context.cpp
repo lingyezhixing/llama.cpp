@@ -2066,6 +2066,10 @@ private:
                 slot.prompt_clear();
                 slot.tree_heal = heal;
             }
+
+            if (++tree_ops % 64 == 0) {
+                SRV_INF("kv tree stats: %s\n", tree->stats_line().c_str());
+            }
         } else {
             slot.prompt_save(*prompt_cache);
 
