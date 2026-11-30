@@ -405,6 +405,22 @@ workspace. CUDA graph capture falls back to one lane. The 184K single-lane
 figure re-measured at 373.6 here; an earlier session gave 388.4, so treat
 cross-session 184K numbers as +-4%.
 
+Full prefill from zero, `llama-bench -p N -n 128`, production binary. The route
+now rejects `n_kv < 16384`, so the first 16K tokens of a long prefill stay on
+FATTN; `LLAMA_SM70_GQA_MIN_KV` overrides the floor:
+
+| point | FATTN | 2 lanes | delta |
+|---|---:|---:|---:|
+| pp2048 | 1139.83 | 1140.64 | ~0 |
+| pp8192 | 1091.08 | 1091.88 | ~0 |
+| pp32768 | 926.27 | 973.74 | +5.1% |
+| pp65536 | 770.38 | 868.11 | +12.7% |
+| pp131072 | 579.75 | 715.20 | +23.4% |
+
+The 2048 row is a back-to-back A/C check with the same binary; the 8192+ rows
+come from the matrix run, so cross-session noise is about +-1-2%. tg128 stays
+within 27.3-27.9 tok/s on both arms.
+
 Correctness: `test-backend-ops -o FLASH_ATTN_EXT` passes 18/18 opt-in D256/GQA6
 cases (kv 17/113/8191, nb 257, F16/q8_0 K and V, permuted K/V), and the route
 unit test passes 24/24. PPL at `-c 512` is

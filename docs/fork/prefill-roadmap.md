@@ -173,7 +173,9 @@ b32 已删除. 详见 `docs/fork/plans/2026-11-29-sm70-gqa-70t.md` Task 5.
 F16 mirror, 但 mirror 改成按 head 做: 每 head 94MB/lane, 用完复用, 不再整块
 377MB. q8_0 K/V 在 184K、2 lane 下可用 (426.1 tok/s), K cache 的 177MB 真正
 省下来了. 2 lane 并发成为默认: pp1024 d64K 666.3 -> 683.4, d184K 373.6 ->
-430.4; 4 lane 只再多 1-2%, 不值多出的 scores. per-block dequant 仍是进一步
+430.4; 4 lane 只再多 1-2%, 不值多出的 scores. 路由增加 16K 最小 KV 阈值,
+短 prefill 回退 FATTN: 从 0 完整 prefill 下 pp32768 +5.1%, pp65536 +12.7%,
+pp131072 +23.4%, pp2048/8192 与 FATTN 持平. per-block dequant 仍是进一步
 缩小 94MB mirror 的备选, 原型已挂起.
 
 ### 4.5 Phase 0: 可行性 spike
