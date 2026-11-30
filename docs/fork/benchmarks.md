@@ -483,7 +483,8 @@ FLASH_ATTN_EXT` 4497/4497. A 27K-token prompt plus 128 greedy tokens run twice
 with `LLAMA_SM70_GQA=1` produced identical text. The old "18/18 opt-in" note
 above is from before the upstream FA test expansion.
 
-Open speed items: the PV GEMM has 96 CTAs per KV block (64x256 tile, 1.2 waves
-on 80 SMs); a split-K or 128-wide N tile is the direct analogue of the upstream
-stream-K work. `kBlockN=16384` is the other cheap test. Neither is measured
-yet.
+The PV wave and block-size screens at pp65536 did not help: `PV_TB_N=128`
+888.49, `PV_TB_M=32` 877.84, `kBlockN=16384` 876.63, against 893.83 for the
+current 64x256 tile and 8192 block. The PV GEMM has only 96 CTAs per KV block
+(1.2 waves on 80 SMs), but the two-lane overlap already fills the tail; a full
+split-K implementation is not worth it. Keep the current config.
