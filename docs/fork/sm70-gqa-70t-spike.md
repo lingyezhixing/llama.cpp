@@ -83,7 +83,7 @@ Q=1024 相对 Q=8000 单 head 掉约 23%.
 ## 决策
 
 - 移植 screen (`flash_fwd_d256_gqa_arch_sm70.cu`), 不移植 79T (`prefill.cu`).
-- Port 必须支持 **2-4 个 KV head 并发** (grid z 或 2-4 stream), 不能 per-head 串行.
+- Port 支持 **2-4 个 KV head 并发** (2-4 stream). 实测 2 lane 是默认; 4 lane 在 184K 只再多 ~1.6%, 不值多出的 200 MB scores.
 - Workspace 约束下优先 2 head + block 24576-32768, 或 4 head + block 8192; 由移植后的实测决定.
 - screen 的精度 profile 是 F16 scores + F16 PV accum + F32 state. 移植后实测: F32-partial 变体 (b32) 在 8K+128 token 上与 FATTN 逐字节一致, 但慢 1.2%-4.3%, 而 F16 partial 已不低于 1CatAI 生产, 故选 F16 partial. 详见 plan Task 5.
 - 数值/质量检查留到移植后的 `test-backend-ops` + PPL; 本 spike 只测速度.
@@ -99,14 +99,25 @@ Q=1024 相对 Q=8000 单 head 掉约 23%.
 | pp1024 @ d64K | 572.57 | 667.64 | +16.6% |
 | pp1024 @ d184K | 299.32 | 388.43 | +29.8% |
 
-184K 下 attention 算子从 ~31T 提到 ~45T。和 spike 的参考对比:
+184K 下 attention 算子从 ~31T 提到 ~45T。同一会话的并发对比:
+
+| point | 1 lane | 2 lanes | 4 lanes |
+|---|---:|---:|---:|
+| pp1024 @ d64K | 666.3 | 683.4 | 696.2 |
+| pp1024 @ d184K | 373.6 | 430.4 | 437.1 |
+
+单 lane 的 184K 在另一次会话是 388.4, 会话间约 +-4%.
+
+和 spike 的参考对比:
 
 - 同一个 screen harness 在 Q=1024/KV=184K、block 8192 是 47.5T; 端口 45T, 已经到 95%.
 - screen 在 block 32768 是 51.9T, 端口还有 block size 这一档 (~8%).
 - 70T 是 Q=8192 的数字; 我们在 Q=1024 下的单 head 上限约 52T, 剩下的差距要靠 2-4 个 KV head 并发 (spike 实测 2 head 2.0x).
 
-当前仍是 per-KV-head 串行, 2-4 head 并发是下一步; PV transform 的 row-stat
-目前走 `__device__` 全局, 并发前必须先改成 launch 参数.
+当前默认 2 lane (`LLAMA_SM70_GQA_HEADS=1|2|4`), row stats 已从 `__device__`
+全局改成 kernel 参数, CUDA graph 捕获时自动退回 1 lane. 进程内 2 lane 的
+端到端收益是 +2.6% @64K / +15.2% @184K, 低于 spike 里多进程 2.0x 的算子
+收益: 两条 lane 基本同相位, 真正重叠的主要是 PV 尾巴; 4 lane 只再多 1-2%.
 
 移植中真正卡住的两处:
 

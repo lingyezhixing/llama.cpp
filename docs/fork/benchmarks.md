@@ -359,10 +359,13 @@ the fallback. Measured on the V100 with `-ngl 99 -fa on -ctv q8_0 -b 4096 -ub 10
 | pp1024 @ d16K | 920.13 | 912.41 | -0.8% |
 | pp1024 @ d32K | 757.44 | 777.57 | +2.7% |
 | pp1024 @ d64K | 572.57 | 667.64 | +16.6% |
-| pp1024 @ d184K | 299.32 | 388.43 | +29.8% |
+| pp1024 @ d184K | 299.32 | 373.62 | +24.8% |
+
+The 184K port row is the current one-lane re-measurement; an earlier build gave
+388.4, so treat cross-session 184K numbers as +-4%.
 
 Attention-only throughput at 184K, from a NOOP run as the baseline: FATTN about
-31 TF/s, GQA about 45 TF/s. The 64K decomposition gives QK 307 ms and PV 230 ms
+31 TF/s, GQA about 45 TF/s one lane. The 64K decomposition gives QK 307 ms and PV 230 ms
 per 1024-token prefill; the reference screen harness at the same shape is
 QK 274 ms + PV 261 ms.
 
@@ -378,9 +381,34 @@ What made the difference, in order:
 A per-head K repack was tried and removed: it was neutral at 64K and the copy
 cost outweighs the locality gain.
 
-Correctness: `test-backend-ops -o FLASH_ATTN_EXT` passes 15/15 opt-in D256/GQA6
-cases (kv 17/113/8191, nb 257, F16/q8_0 V, permuted K/V), and the route unit
-test passes 24/24. PPL at `-c 512` is
+KV types: F16 K/V are read in place. Any other type with a `to_fp16`
+converter is mirrored once per op into a dense F16 buffer, the same
+`get_f16_extra_data` path FATTN's prefill uses. The mirror keeps the logical
+source layout, so q8_0/q4_0 K and V, ragged KV and permuted views work.
+Separate pp1024 @ d64K runs: K/F16 V/q8_0 667.4, K/q8_0 V/q8_0 664.7,
+K/q8_0 V/F16 669.7. At 184K K/q8_0 V/q8_0 measured 383.2 (single run, both
+mirrors live). The K mirror is 377 MB at 184K, so quantized K does not lower
+peak memory in this layout: it trades 177 MB of cache for a 377 MB mirror.
+A per-block dequant variant was prototyped and parked: it removes both
+mirrors but hit an illegal access on CUDA graph replay.
+
+KV-head concurrency: each head owns disjoint K/V slices and output heads, so
+heads run in pairs on private streams, one workspace slice per lane, joined on
+the caller's stream. Same-session numbers:
+
+| point | 1 lane | 2 lanes | 4 lanes |
+|---|---:|---:|---:|
+| pp1024 @ d64K | 666.3 | 683.4 | 696.2 |
+| pp1024 @ d184K | 373.6 | 430.4 | 437.1 |
+
+Two lanes are the default; four add ~1-2% at 184K and another ~200 MB of score
+workspace. CUDA graph capture falls back to one lane. The 184K single-lane
+figure re-measured at 373.6 here; an earlier session gave 388.4, so treat
+cross-session 184K numbers as +-4%.
+
+Correctness: `test-backend-ops -o FLASH_ATTN_EXT` passes 18/18 opt-in D256/GQA6
+cases (kv 17/113/8191, nb 257, F16/q8_0 K and V, permuted K/V), and the route
+unit test passes 24/24. PPL at `-c 512` is
 4.3578 for both arms, but the perplexity tool issues n_q=128 calls, so that
 number does not exercise the route yet. A route-active quality gate is pending.
 
@@ -390,10 +418,9 @@ accumulator, FP16 block partial, F32 cross-block state, and an F32 final write
 removed: it matched FATTN on an 8K+128-token sample but cost 1.2% at 8K and
 4.3% at 64K, and the F16 path already matches the field-tested 1CatAI envelope.
 
-Open gaps: KV heads run sequentially (the spike measured 2.0x for 2 heads and
-2.4-2.6x for 4); block size is 8192 (32768 is 8% faster in the harness);
-concurrency is the main remaining lever toward the 70T target. The
-`__device__` row-stat globals in the PV transform must move into the launch
-parameters before any concurrent-head scheme. The causal-prefix skip assumes a
-fully visible KV prefix (see the `ggml_flash_attn_ext_set_causal` comment);
-producer-side ownership is still open.
+Open gaps: block size is 8192 (32768 is 8% faster in the harness but conflicts
+with two-lane workspace at 184K); the route-active quality gate; and whether
+per-block dequant is worth replacing the whole-cache mirrors. The causal-prefix
+skip assumes a fully visible KV prefix (see the
+`ggml_flash_attn_ext_set_causal` comment); producer-side ownership is still
+open.

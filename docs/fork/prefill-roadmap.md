@@ -169,6 +169,12 @@ F16). F32-partial 变体 (b32) 实测在 8K+128 token 上与 FATTN 逐字节一�
 pp8192 慢 1.2%, pp1024 @ d64K 慢 4.3%; 由于需求只是"不低于 1CatAI 生产",
 b32 已删除. 详见 `docs/fork/plans/2026-11-29-sm70-gqa-70t.md` Task 5.
 
+**后续落地 (2026-11-30):** KV 类型扩展到所有带 `to_fp16` 的缓存类型, 用整块
+F16 mirror; q8_0 K/V 在 184K 可用 (383.2 tok/s), 但 K mirror 377MB 抵消了
+K cache 的 177MB, 峰值不降. 2 lane 并发成为默认: pp1024 d64K 666.3 -> 683.4,
+d184K 373.6 -> 430.4; 4 lane 只再多 1-2%, 不值多出的 scores. per-block
+dequant 能去掉 mirror, 但原型在 CUDA graph 回放上失败, 已挂起.
+
 ### 4.5 Phase 0: 可行性 spike
 
 目的: 在投入 1-2 周移植前, 确认 Q=1024/KV=184K 下 GQA 路线还剩多少, 以及三个 profile 的折中.
