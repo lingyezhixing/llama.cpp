@@ -264,6 +264,15 @@ struct PVLauncher {
 
 }  // namespace
 
+int fattn_sm70_gqa_min_kv() {
+    static const int min_kv = []() {
+        const char * env = getenv("LLAMA_SM70_GQA_MIN_KV");
+        const int n = env != nullptr ? atoi(env) : 16384;
+        return std::max(0, n);
+    }();
+    return min_kv;
+}
+
 int fattn_sm70_gqa_heads() {
     static const int heads = []() {
         const char * env = getenv("LLAMA_SM70_GQA_HEADS");
@@ -471,6 +480,7 @@ bool fattn_sm70_gqa_supported(const ggml_tensor * dst, int cc) {
     r.v_row_stride = V->type == GGML_TYPE_F16
         ? int(V->nb[1] / v_ts * ggml_blck_size(V->type))
         : 256;
+    r.min_kv = fattn_sm70_gqa_min_kv();
 
     return fattn_sm70_gqa_accepts(r);
 }

@@ -38,6 +38,7 @@ int main() {
         /*v_col_stride*/ 1,
         /*k_row_stride*/ 256,
         /*v_row_stride*/ 256,
+        /*min_kv*/ 1,
     };
 
     expect("accept", base, true);
@@ -111,11 +112,17 @@ int main() {
     {
         auto r = base; r.v_row_stride = 255;        expect("v row stride", r, false);
     }
+    {
+        auto r = base; r.min_kv = 16384; r.n_kv = 16384; expect("min kv accept", r, true);
+    }
+    {
+        auto r = base; r.min_kv = 16384; r.n_kv = 16383; expect("min kv reject", r, false);
+    }
 
     if (g_failures != 0) {
         std::fprintf(stderr, "route policy: %d case(s) failed\n", g_failures);
         return 1;
     }
-    std::printf("route policy: 24 cases ok\n");
+    std::printf("route policy: 26 cases ok\n");
     return 0;
 }

@@ -29,6 +29,7 @@ struct fattn_sm70_gqa_route {
     int      v_col_stride;    // in elements, must be 1
     int      k_row_stride;    // in elements
     int      v_row_stride;    // in elements
+    int64_t  min_kv;          // minimum KV length for this route
 };
 
 inline bool fattn_sm70_gqa_accepts(const fattn_sm70_gqa_route & r) {
@@ -37,6 +38,7 @@ inline bool fattn_sm70_gqa_accepts(const fattn_sm70_gqa_route & r) {
            r.dv == 256 &&
            r.n_q >= 256 &&
            r.n_kv >= 1 &&
+           r.n_kv >= r.min_kv &&
            r.n_seq == 1 &&
            r.gqa_ratio == 6 &&
            r.has_mask &&
