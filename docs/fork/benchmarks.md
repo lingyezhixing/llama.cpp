@@ -439,3 +439,51 @@ per-block dequant is worth shrinking the 94 MB per-head mirror further. The caus
 skip assumes a fully visible KV prefix (see the
 `ggml_flash_attn_ext_set_causal` comment); producer-side ownership is still
 open.
+
+## Rebase onto upstream 81a22ceb7 (2026-11-30)
+
+The branch moved from the 11/14 upstream base `6d3568e31` to `81a22ceb7`
+(11/30), 458 upstream commits. 22 of the 23 fork commits are kept. The
+ReplaySSM commit is dropped: upstream `d35dc4d9e` ("GDN: use replay instead of
+rollback") keeps one state plane plus the pending inputs, fuses the replay into
+the gdn op, and enables it for qwen35 whenever `n_rs_seq > 0`.
+`GGML_CUDA_GDN_REPLAY` no longer exists; a stale value in a startup script is
+ignored. State blobs written by the old binary use a different
+`LLAMA_STATE_SEQ_VERSION` and are not readable by the new one.
+
+Conflicts resolved in the rebase: the FA sinks/bias rename, the server prompt
+cache move from `server-task.cpp` to `server-slot-sched.cpp`, the `--kv-tree`
+hookup on the new `update_prompt_cache()` path, the SM70 CMake target, and the
+causal-prefix op param next to the new FA op params.
+
+Full prefill from zero, `llama-bench -p N -n 0 -r 2`, build-sm70 70-real, same
+session for V1 and V2. Stock is the rebuilt 81a22ceb7 binary from a separate
+session, so cross-session noise applies:
+
+| point | stock | V1 FATTN | V2 2 lanes | V2 vs stock | V2 vs V1 |
+|---|---:|---:|---:|---:|---:|
+| pp2048 | 1145.19 | 1198.18 | 1184.66 | +3.4% | -1.1% |
+| pp8192 | 1090.21 | 1143.32 | 1134.04 | +4.0% | -0.8% |
+| pp32768 | 931.48 | 969.31 | 1007.17 | +8.1% | +3.9% |
+| pp65536 | 783.16 | 808.90 | 893.83 | +14.1% | +10.5% |
+| pp131072 | 597.67 | 612.02 | 731.42 | +22.4% | +19.5% |
+
+At 2K and 8K V2 falls back to FATTN because of the 16K floor, so the V1/V2
+difference there is run noise. V1 is now above stock at every point (+2.4% to
++4.9%), which is the upstream FATTN gain. V2 gained 2.3% to 3.9% over the old
+build from the non-attention upstream changes. `pp1024 @ d65536` is 704.42 for
+V2 (stock 593.30, old V2 691.80).
+
+The 16K floor stays. At d16K FATTN is 964.29 in this session and the route is
+within noise of it; from 32K up V2 is still ahead, so there is no reason to
+move the floor.
+
+Correctness after the rebase: `test-fattn-route` 26/26, `test-backend-ops -o
+FLASH_ATTN_EXT` 4497/4497. A 27K-token prompt plus 128 greedy tokens run twice
+with `LLAMA_SM70_GQA=1` produced identical text. The old "18/18 opt-in" note
+above is from before the upstream FA test expansion.
+
+Open speed items: the PV GEMM has 96 CTAs per KV block (64x256 tile, 1.2 waves
+on 80 SMs); a split-K or 128-wide N tile is the direct analogue of the upstream
+stream-K work. `kBlockN=16384` is the other cheap test. Neither is measured
+yet.

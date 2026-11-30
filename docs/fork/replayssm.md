@@ -1,5 +1,11 @@
 # ReplaySSM
 
+> Superseded on 2026-11-30: the rebase onto upstream `81a22ceb7` drops this fork
+> implementation. Upstream `d35dc4d9e` ("GDN: use replay instead of rollback")
+> keeps one state plane plus the pending inputs, fuses the replay into the gdn
+> op, and enables it for qwen35 when `n_rs_seq > 0`. `GGML_CUDA_GDN_REPLAY` no
+> longer exists. Keep this file as history.
+
 Motivation: speculative decoding rolls the GDN recurrent state back after rejected draft
 tokens. The stock design keeps `1 + n_rs_seq` full state snapshots (one per rollback
 step, ~144 MiB each per sequence for the 27B model). ReplaySSM instead keeps a single

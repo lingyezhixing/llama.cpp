@@ -46,7 +46,10 @@ Lessons:
   user-level variables. `GGML_CUDA_GDN_REPLAY=1` had been set with `setx` during the T24
   deployment, so production ran ReplaySSM even though the launcher config showed nothing.
   Check both the launcher row and
-  `[Environment]::GetEnvironmentVariable('GGML_CUDA_GDN_REPLAY','User')`.
+  `[Environment]::GetEnvironmentVariable('GGML_CUDA_GDN_REPLAY','User')`. After the
+  2026-11-30 rebase (`81a22ceb7`) the fork no longer reads this variable: upstream
+  `rs_replay` replaces ReplaySSM and turns on automatically for qwen35. Remove the stale
+  `setx` value.
 - Env vars read once into `static`/constructor state need a restart to change; the tuning
   knobs (`GGML_CUDA_FATTN_*`) are documented in `FORK-NOTES.md`.
 
