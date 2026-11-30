@@ -453,16 +453,17 @@ bool fattn_sm70_gqa_supported(const ggml_tensor * dst, int cc) {
     r.logit_softcap = logit_softcap;
     r.q_f32 = Q->type == GGML_TYPE_F32 && Q->nb[0] == sizeof(float);
 
+    const size_t k_ts = ggml_type_size(K->type);
     const size_t v_ts = ggml_type_size(V->type);
 
-    // F16 is read in place; any other type is dequantized once into a dense
-    // F16 mirror, exactly like FATTN's prefill path.
+    // F16 is read in place; any other type is dequantized per head into a
+    // dense F16 mirror through the strided to_fp16 path.
     r.k_f16_ok = K->type == GGML_TYPE_F16
         ? K->nb[0] == sizeof(half)
-        : (ggml_get_to_fp16_cuda(K->type) != nullptr && ggml_is_contiguously_allocated(K));
+        : (ggml_get_to_fp16_nc_cuda(K->type) != nullptr && K->nb[0] == k_ts);
     r.v_f16_ok = V->type == GGML_TYPE_F16
         ? V->nb[0] == sizeof(half)
-        : (ggml_get_to_fp16_cuda(V->type) != nullptr && ggml_is_contiguously_allocated(V));
+        : (ggml_get_to_fp16_nc_cuda(V->type) != nullptr && V->nb[0] == v_ts);
 
     r.k_col_stride = K->type == GGML_TYPE_F16 ? int(K->nb[0] / sizeof(half)) : 1;
     r.v_col_stride = V->type == GGML_TYPE_F16 ? int(V->nb[0] / sizeof(half)) : 1;
@@ -502,37 +503,11 @@ void fattn_sm70_gqa_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const bool k_f16 = K->type == GGML_TYPE_F16;
     const bool v_f16 = V->type == GGML_TYPE_F16;
 
-    const ggml_cuda_flash_attn_ext_f16_extra_data f16 =
-        ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, !k_f16, !v_f16);
-
-    const half * K16 = k_f16 ? (const half *) K->data : (const half *) f16.K;
-    if (!k_f16) {
-        to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
-        GGML_ASSERT(to_fp16 != nullptr && K16 != nullptr);
-        to_fp16(K->data, (half *) K16, ggml_nelements(K), stream);
-    }
-
-    half * V16 = v_f16 ? (half *) V->data : (half *) f16.V;
-    if (!v_f16) {
-        to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
-        GGML_ASSERT(to_fp16 != nullptr && V16 != nullptr);
-        to_fp16(V->data, V16, ggml_nelements(V), stream);
-    }
-    // Per-head bases and row strides in elements. The KV cache is token-major
-    // with all heads inside one token row, so nb[2] < nb[1] is normal. The
-    // F16 mirror keeps the same logical layout as the quantized source.
-    const int64_t k_ld = k_f16
-        ? K->nb[1] / sizeof(half)
-        : K->nb[1] / ggml_type_size(K->type) * ggml_blck_size(K->type);
-    const int64_t k_head_stride = k_f16
-        ? K->nb[2] / sizeof(half)
-        : K->nb[2] / ggml_type_size(K->type) * ggml_blck_size(K->type);
-    const int64_t v_ld = v_f16
-        ? V->nb[1] / sizeof(half)
-        : V->nb[1] / ggml_type_size(V->type) * ggml_blck_size(V->type);
-    const int64_t v_head_stride = v_f16
-        ? V->nb[2] / sizeof(half)
-        : V->nb[2] / ggml_type_size(V->type) * ggml_blck_size(V->type);
+    // Per-head F16 mirrors. A head is dequantized into a dense 256-wide
+    // buffer and reused for the next head on the same lane.
+    const size_t head_elems = (size_t) 256 * n_kv;
+    const int64_t k_s01 = K->nb[1] / ggml_type_size(K->type);
+    const int64_t v_s01 = V->nb[1] / ggml_type_size(V->type);
 
     // A KV head is independent of the others: separate K/V slices, separate
     // output heads. Run up to four lanes, each with its own workspace.
@@ -541,6 +516,10 @@ void fattn_sm70_gqa_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int lanes = capture == cudaStreamCaptureStatusNone
         ? std::min(fattn_sm70_gqa_heads(), int(n_kv_head))
         : 1;
+
+    char * sm70_extra = (char *) dst->data + GGML_PAD(ggml_nbytes(dst), 128);
+    half * k_mirror = (half *) sm70_extra;
+    half * v_mirror = k_mirror + (k_f16 ? 0 : (size_t) lanes * head_elems);
 
     ggml_cuda_pool & pool = ctx.pool();
     const size_t row_dim_stride = (size_t) rows_up * 256;
@@ -606,14 +585,39 @@ void fattn_sm70_gqa_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             half  * vpad_l   = vpad.get()    + (size_t) lane * vpad_stride;
 
             const int head0 = head * gqa;
-            const half * K_head = K16 + head * k_head_stride;
-            half * V_head = V16 + head * v_head_stride;
+
+            const half * K_head;
+            int qk_b_ld;
+            if (k_f16) {
+                K_head = (const half *) ((const char *) K->data + head * K->nb[2]);
+                qk_b_ld = int(K->nb[1] / sizeof(half));
+            } else {
+                half * k_buf = k_mirror + (size_t) lane * head_elems;
+                to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(K->type);
+                GGML_ASSERT(to_fp16 != nullptr && k_buf != nullptr);
+                to_fp16((const char *) K->data + head * K->nb[2], k_buf, 256, n_kv, 1, 1, k_s01, 0, 0, s);
+                K_head = k_buf;
+                qk_b_ld = 256;
+            }
+
+            const half * V_head;
+            int v_ld;
+            if (v_f16) {
+                V_head = (const half *) ((const char *) V->data + head * V->nb[2]);
+                v_ld = int(V->nb[1] / sizeof(half));
+            } else {
+                half * v_buf = v_mirror + (size_t) lane * head_elems;
+                to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(V->type);
+                GGML_ASSERT(to_fp16 != nullptr && v_buf != nullptr);
+                to_fp16((const char *) V->data + head * V->nb[2], v_buf, 256, n_kv, 1, 1, v_s01, 0, 0, s);
+                V_head = v_buf;
+                v_ld = 256;
+            }
 
             pack_q_kernel<<<pack_blocks, threads, 0, s>>>(
                 (const float *) Q->data, q16_l, q_nb1, q_nb2, head0, rows, gqa);
 
             const Element * qk_b = (const Element *) K_head;
-            const int qk_b_ld = int(k_ld);
             check(cudaMemsetAsync(q16_l + (size_t) rows * 256, 0,
                                   (size_t) (rows_up - rows) * 256 * sizeof(half), s), "zero q pad");
 

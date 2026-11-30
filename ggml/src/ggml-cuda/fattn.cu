@@ -911,8 +911,9 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
         } break;
         case BEST_FATTN_KERNEL_SM70_GQA:
-            need_f16_K = K->type != GGML_TYPE_F16;
-            need_f16_V = V->type != GGML_TYPE_F16;
+            // The route dequantizes K/V per head into its own workspace.
+            need_f16_K = false;
+            need_f16_V = false;
             break;
         case BEST_FATTN_KERNEL_NONE:
             break;
@@ -921,7 +922,19 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
         ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, need_f16_K, need_f16_V);
 
-    return f16_extra.end - (uintptr_t) dst->data;
+    size_t size = f16_extra.end - (uintptr_t) dst->data;
+    if (kernel == BEST_FATTN_KERNEL_SM70_GQA) {
+        const int lanes = std::min(fattn_sm70_gqa_heads(), int(K->ne[2]));
+        const size_t head_bytes = (size_t) 256 * K->ne[1] * sizeof(half);
+        size = GGML_PAD(size, 128);
+        if (K->type != GGML_TYPE_F16) {
+            size += (size_t) lanes * head_bytes;
+        }
+        if (V->type != GGML_TYPE_F16) {
+            size += (size_t) lanes * head_bytes;
+        }
+    }
+    return size;
 }
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
