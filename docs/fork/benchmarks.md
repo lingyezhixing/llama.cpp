@@ -381,16 +381,15 @@ What made the difference, in order:
 A per-head K repack was tried and removed: it was neutral at 64K and the copy
 cost outweighs the locality gain.
 
-KV types: F16 K/V are read in place. Any other type with a `to_fp16`
-converter is mirrored once per op into a dense F16 buffer, the same
-`get_f16_extra_data` path FATTN's prefill uses. The mirror keeps the logical
-source layout, so q8_0/q4_0 K and V, ragged KV and permuted views work.
-Separate pp1024 @ d64K runs: K/F16 V/q8_0 667.4, K/q8_0 V/q8_0 664.7,
-K/q8_0 V/F16 669.7. At 184K K/q8_0 V/q8_0 measured 383.2 (single run, both
-mirrors live). The K mirror is 377 MB at 184K, so quantized K does not lower
-peak memory in this layout: it trades 177 MB of cache for a 377 MB mirror.
-A per-block dequant variant was prototyped and parked: it removes both
-mirrors but hit an illegal access on CUDA graph replay.
+KV types: F16 K/V are read in place. Any other type with a strided `to_fp16`
+converter is dequantized one head at a time into a dense 256-wide buffer and
+reused across heads, so the mirror is 94 MB per head per lane at 184K (376 MB
+for two lanes with both K and V quantized). The buffer lives in the op
+workspace after `dst`, which keeps CUDA graph replay valid. Separate pp1024 @
+d64K runs: K/F16 V/q8_0 667.4, K/q8_0 V/q8_0 664.7, K/q8_0 V/F16 669.7.
+At 184K with two lanes: K/F16 V/q8_0 430.8, K/q8_0 V/q8_0 426.1 with the K
+cache halved. A per-block dequant variant was parked; it is only interesting
+if the 94 MB per-head mirror still does not fit.
 
 KV-head concurrency: each head owns disjoint K/V slices and output heads, so
 heads run in pairs on private streams, one workspace slice per lane, joined on
@@ -420,7 +419,7 @@ removed: it matched FATTN on an 8K+128-token sample but cost 1.2% at 8K and
 
 Open gaps: block size is 8192 (32768 is 8% faster in the harness but conflicts
 with two-lane workspace at 184K); the route-active quality gate; and whether
-per-block dequant is worth replacing the whole-cache mirrors. The causal-prefix
+per-block dequant is worth shrinking the 94 MB per-head mirror further. The causal-prefix
 skip assumes a fully visible KV prefix (see the
 `ggml_flash_attn_ext_set_causal` comment); producer-side ownership is still
 open.
