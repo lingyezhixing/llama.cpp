@@ -431,13 +431,24 @@ bool fattn_sm70_gqa_supported(const ggml_tensor * dst, int cc) {
     r.has_alibi = max_bias != 0.0f;
     r.logit_softcap = logit_softcap;
     r.q_f32 = Q->type == GGML_TYPE_F32 && Q->nb[0] == sizeof(float);
-    r.k_f16 = K->type == GGML_TYPE_F16;
-    r.v_f16_ok = V->type == GGML_TYPE_F16 ||
-        (ggml_get_to_fp16_cuda(V->type) != nullptr && ggml_is_contiguously_allocated(V));
-    r.k_col_stride = int(K->nb[0] / sizeof(half));
-    r.v_col_stride = int(V->nb[0] / ggml_type_size(V->type) * ggml_blck_size(V->type));
-    r.k_row_stride = int(K->nb[1] / sizeof(half));
-    r.v_row_stride = int(V->nb[1] / ggml_type_size(V->type) * ggml_blck_size(V->type));
+
+    const size_t v_ts = ggml_type_size(V->type);
+
+    // F16 is read in place; any other type is dequantized once into a dense
+    // F16 mirror, exactly like FATTN's prefill path.
+    r.k_f16_ok = K->type == GGML_TYPE_F16
+        ? K->nb[0] == sizeof(half)
+        : (ggml_get_to_fp16_cuda(K->type) != nullptr && ggml_is_contiguously_allocated(K));
+    r.v_f16_ok = V->type == GGML_TYPE_F16
+        ? V->nb[0] == sizeof(half)
+        : (ggml_get_to_fp16_cuda(V->type) != nullptr && ggml_is_contiguously_allocated(V));
+
+    r.k_col_stride = K->type == GGML_TYPE_F16 ? int(K->nb[0] / sizeof(half)) : 1;
+    r.v_col_stride = V->type == GGML_TYPE_F16 ? int(V->nb[0] / sizeof(half)) : 1;
+    r.k_row_stride = K->type == GGML_TYPE_F16 ? int(K->nb[1] / sizeof(half)) : 256;
+    r.v_row_stride = V->type == GGML_TYPE_F16
+        ? int(V->nb[1] / v_ts * ggml_blck_size(V->type))
+        : 256;
 
     return fattn_sm70_gqa_accepts(r);
 }
@@ -467,22 +478,40 @@ void fattn_sm70_gqa_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     cudaStream_t stream = ctx.stream();
 
-    const ggml_cuda_flash_attn_ext_f16_extra_data f16 =
-        ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, false, true);
+    const bool k_f16 = K->type == GGML_TYPE_F16;
+    const bool v_f16 = V->type == GGML_TYPE_F16;
 
-    const half * K16 = (const half *) K->data;
-    half * V16 = V->type == GGML_TYPE_F16 ? (half *) V->data : (half *) f16.V;
-    if (V->type != GGML_TYPE_F16) {
+    const ggml_cuda_flash_attn_ext_f16_extra_data f16 =
+        ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, !k_f16, !v_f16);
+
+    const half * K16 = k_f16 ? (const half *) K->data : (const half *) f16.K;
+    if (!k_f16) {
+        to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
+        GGML_ASSERT(to_fp16 != nullptr && K16 != nullptr);
+        to_fp16(K->data, (half *) K16, ggml_nelements(K), stream);
+    }
+
+    half * V16 = v_f16 ? (half *) V->data : (half *) f16.V;
+    if (!v_f16) {
         to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
         GGML_ASSERT(to_fp16 != nullptr && V16 != nullptr);
         to_fp16(V->data, V16, ggml_nelements(V), stream);
     }
     // Per-head bases and row strides in elements. The KV cache is token-major
-    // with all heads inside one token row, so nb[2] < nb[1] is normal.
-    const int64_t k_ld = K->nb[1] / sizeof(half);
-    const int64_t k_head_stride = K->nb[2] / sizeof(half);
-    const int64_t v_ld = V->nb[1] / ggml_type_size(V->type) * ggml_blck_size(V->type);
-    const int64_t v_head_stride = V->nb[2] / ggml_type_size(V->type) * ggml_blck_size(V->type);
+    // with all heads inside one token row, so nb[2] < nb[1] is normal. The
+    // F16 mirror keeps the same logical layout as the quantized source.
+    const int64_t k_ld = k_f16
+        ? K->nb[1] / sizeof(half)
+        : K->nb[1] / ggml_type_size(K->type) * ggml_blck_size(K->type);
+    const int64_t k_head_stride = k_f16
+        ? K->nb[2] / sizeof(half)
+        : K->nb[2] / ggml_type_size(K->type) * ggml_blck_size(K->type);
+    const int64_t v_ld = v_f16
+        ? V->nb[1] / sizeof(half)
+        : V->nb[1] / ggml_type_size(V->type) * ggml_blck_size(V->type);
+    const int64_t v_head_stride = v_f16
+        ? V->nb[2] / sizeof(half)
+        : V->nb[2] / ggml_type_size(V->type) * ggml_blck_size(V->type);
 
     ggml_cuda_pool & pool = ctx.pool();
     ggml_cuda_pool_alloc<half>  q16(pool);     q16.alloc((size_t) rows_up * 256);

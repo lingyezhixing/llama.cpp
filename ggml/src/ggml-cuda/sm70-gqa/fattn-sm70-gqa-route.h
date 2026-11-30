@@ -23,7 +23,7 @@ struct fattn_sm70_gqa_route {
     bool     has_alibi;       // max_bias != 0
     float    logit_softcap;
     bool     q_f32;           // Q is F32 with nb[0] == sizeof(float)
-    bool     k_f16;           // K readable as F16 without conversion
+    bool     k_f16_ok;        // K is F16, or convertible through the to_fp16 path
     bool     v_f16_ok;        // V is F16 or convertible through the to_fp16 path
     int      k_col_stride;    // in elements, must be 1
     int      v_col_stride;    // in elements, must be 1
@@ -49,7 +49,7 @@ inline bool fattn_sm70_gqa_accepts(const fattn_sm70_gqa_route & r) {
            !r.has_alibi &&
            r.logit_softcap == 0.0f &&
            r.q_f32 &&
-           r.k_f16 &&
+           r.k_f16_ok &&
            r.v_f16_ok &&
            r.k_col_stride == 1 && r.v_col_stride == 1 &&
            r.k_row_stride >= 256 && r.k_row_stride % 8 == 0 &&

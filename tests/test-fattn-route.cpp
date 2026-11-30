@@ -32,7 +32,7 @@ int main() {
         /*has_alibi*/ false,
         /*logit_softcap*/ 0.0f,
         /*q_f32*/ true,
-        /*k_f16*/ true,
+        /*k_f16_ok*/ true,
         /*v_f16_ok*/ true,
         /*k_col_stride*/ 1,
         /*v_col_stride*/ 1,
@@ -94,7 +94,7 @@ int main() {
         auto r = base; r.q_f32 = false;             expect("q f32", r, false);
     }
     {
-        auto r = base; r.k_f16 = false;             expect("k f16", r, false);
+        auto r = base; r.k_f16_ok = false;          expect("k f16 ok", r, false);
     }
     {
         auto r = base; r.v_f16_ok = false;          expect("v f16", r, false);

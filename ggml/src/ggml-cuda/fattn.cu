@@ -912,7 +912,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
         } break;
         case BEST_FATTN_KERNEL_SM70_GQA:
             need_f16_K = K->type != GGML_TYPE_F16;
-            need_f16_V = true;
+            need_f16_V = V->type != GGML_TYPE_F16;
             break;
         case BEST_FATTN_KERNEL_NONE:
             break;
