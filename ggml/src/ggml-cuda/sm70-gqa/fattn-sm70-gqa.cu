@@ -264,6 +264,15 @@ struct PVLauncher {
 
 }  // namespace
 
+int fattn_sm70_gqa_heads() {
+    static const int heads = []() {
+        const char * env = getenv("LLAMA_SM70_GQA_HEADS");
+        const int n = env != nullptr ? atoi(env) : 2;
+        return std::max(1, std::min(n, 4));
+    }();
+    return heads;
+}
+
 bool fattn_sm70_gqa_enabled() {
     static const bool enabled = []() {
         const char * env = getenv("LLAMA_SM70_GQA");
@@ -275,6 +284,18 @@ bool fattn_sm70_gqa_enabled() {
 namespace {
 
 constexpr int kBlockN = 8192;
+
+// Private streams for the extra KV-head lanes. They never alias the
+// scheduler's streams, so a concurrent graph node cannot share them.
+cudaStream_t side_stream(int device, int lane) {
+    static cudaStream_t streams[GGML_CUDA_MAX_DEVICES][3] = {};
+    GGML_ASSERT(lane >= 1 && lane <= 3);
+    cudaStream_t & res = streams[device][lane - 1];
+    if (res == nullptr) {
+        check(cudaStreamCreateWithFlags(&res, cudaStreamNonBlocking), "create side stream");
+    }
+    return res;
+}
 
 __global__ void pack_q_kernel(
         const float * __restrict__ q,
@@ -513,20 +534,34 @@ void fattn_sm70_gqa_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         ? V->nb[2] / sizeof(half)
         : V->nb[2] / ggml_type_size(V->type) * ggml_blck_size(V->type);
 
+    // A KV head is independent of the others: separate K/V slices, separate
+    // output heads. Run up to four lanes, each with its own workspace.
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    check(cudaStreamIsCapturing(stream, &capture), "check stream capture");
+    const int lanes = capture == cudaStreamCaptureStatusNone
+        ? std::min(fattn_sm70_gqa_heads(), int(n_kv_head))
+        : 1;
+
     ggml_cuda_pool & pool = ctx.pool();
-    ggml_cuda_pool_alloc<half>  q16(pool);     q16.alloc((size_t) rows_up * 256);
-    ggml_cuda_pool_alloc<half>  scores(pool);  scores.alloc((size_t) rows_up * kBlockN);
-    ggml_cuda_pool_alloc<float> qk_max(pool);  qk_max.alloc((size_t) qk_tiles * rows_up);
-    ggml_cuda_pool_alloc<float> qk_sum(pool);  qk_sum.alloc((size_t) qk_tiles * rows_up);
-    ggml_cuda_pool_alloc<half>  partial(pool); partial.alloc((size_t) rows_up * 256);
-    ggml_cuda_pool_alloc<float> acc(pool);     acc.alloc((size_t) rows_up * 256);
-    ggml_cuda_pool_alloc<float> pmax(pool);    pmax.alloc(rows_up);
-    ggml_cuda_pool_alloc<float> psum(pool);    psum.alloc(rows_up);
-    ggml_cuda_pool_alloc<float> oscale(pool);  oscale.alloc(rows_up);
-    ggml_cuda_pool_alloc<float> bscale(pool);  bscale.alloc(rows_up);
+    const size_t row_dim_stride = (size_t) rows_up * 256;
+    const size_t scores_stride = (size_t) rows_up * kBlockN;
+    const size_t stats_stride  = (size_t) qk_tiles * rows_up;
+    const size_t rows_stride   = (size_t) rows_up;
+    const size_t vpad_stride   = (size_t) kBlockN * 256;
+
+    ggml_cuda_pool_alloc<half>  q16(pool);     q16.alloc(lanes * row_dim_stride);
+    ggml_cuda_pool_alloc<half>  scores(pool);  scores.alloc(lanes * scores_stride);
+    ggml_cuda_pool_alloc<float> qk_max(pool);  qk_max.alloc(lanes * stats_stride);
+    ggml_cuda_pool_alloc<float> qk_sum(pool);  qk_sum.alloc(lanes * stats_stride);
+    ggml_cuda_pool_alloc<half>  partial(pool); partial.alloc(lanes * row_dim_stride);
+    ggml_cuda_pool_alloc<float> acc(pool);     acc.alloc(lanes * row_dim_stride);
+    ggml_cuda_pool_alloc<float> pmax(pool);    pmax.alloc(lanes * rows_stride);
+    ggml_cuda_pool_alloc<float> psum(pool);    psum.alloc(lanes * rows_stride);
+    ggml_cuda_pool_alloc<float> oscale(pool);  oscale.alloc(lanes * rows_stride);
+    ggml_cuda_pool_alloc<float> bscale(pool);  bscale.alloc(lanes * rows_stride);
     // CUTLASS's K residue path reads at k = K % 32, which is not 16-byte
     // aligned. Pad the last block to a 32-column multiple instead.
-    ggml_cuda_pool_alloc<half>  vpad(pool);    vpad.alloc((size_t) kBlockN * 256);
+    ggml_cuda_pool_alloc<half>  vpad(pool);    vpad.alloc(lanes * vpad_stride);
 
     const int64_t q_nb1 = Q->nb[1] / sizeof(float); // token stride
     const int64_t q_nb2 = Q->nb[2] / sizeof(float); // head stride
@@ -537,111 +572,153 @@ void fattn_sm70_gqa_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int pack_blocks = (rows * 256 + threads - 1) / threads;
     const int upd_blocks  = (rows + threads - 1) / threads;
     const int pair_blocks = (rows * 128 + threads - 1) / threads;
-    const int kv_blocks   = (int(n_kv) * 256 + threads - 1) / threads;
     const int64_t q_start = n_kv - n_q;
 
-    for (int kvh = 0; kvh < n_kv_head; ++kvh) {
-        const int head0 = kvh * gqa;
-        const half * K_head = K16 + kvh * k_head_stride;
-        half * V_head = V16 + kvh * v_head_stride;
+    for (int kvh = 0; kvh < n_kv_head; kvh += lanes) {
+        const int group = std::min(lanes, int(n_kv_head) - kvh);
+        const bool parallel = group > 1;
 
-        pack_q_kernel<<<pack_blocks, threads, 0, stream>>>(
-            (const float *) Q->data, q16.get(), q_nb1, q_nb2, head0, rows, gqa);
-
-        const Element * qk_b = (const Element *) K_head;
-        const int qk_b_ld = int(k_ld);
-        check(cudaMemsetAsync(q16.get() + (size_t) rows * 256, 0,
-                              (size_t) (rows_up - rows) * 256 * sizeof(half), stream), "zero q pad");
-
-        for (int block = 0; block < blocks; ++block) {
-            const int begin = block * kBlockN;
-            const int width = int(std::min<int64_t>(kBlockN, n_kv - begin));
-
-            // A causal prefill has a fully visible prefix: skip the all-zero
-            // mask for blocks that end before the first query position.
-            const bool prefix_visible = causal && q_start > 0 && begin + width <= q_start;
-
-            typename QKGemmMasked::EpilogueVisitor::FattnSm70GqaMask m;
-            m.ptr = prefix_visible ? nullptr : (const cutlass::half_t *) mask->data;
-            m.row_stride = mask->nb[1] / sizeof(half);
-            m.n_q = int(n_q);
-            m.heads_per_group = gqa;
-            m.kv_base = begin;
-            m.aligned16 = (mask->nb[1] % 16 == 0) &&
-                          (reinterpret_cast<uintptr_t>(mask->data) % 16 == 0) &&
-                          ((begin * sizeof(half)) % 16 == 0);
-
-            // Fixed aligned LD: ragged widths (kv=17/113) must not change the
-            // row stride, CUTLASS vector loads require 8-element alignment.
-            constexpr int kScoresLd = kBlockN;
-            // The masked visitor also carries the ragged-N clamp; the unmasked
-            // one is only safe for full, 8-aligned column counts.
-            const bool use_masked_qk = m.ptr != nullptr || (width % 8) != 0;
-            if (use_masked_qk) {
-                QKGemmMasked qk;
-                typename QKGemmMasked::Arguments args(
-                    {rows_up, width, 256},
-                    1,
-                    {(Element *) q16.get(), QKLayoutA(256)},
-                    {(Element *) qk_b + (int64_t) begin * qk_b_ld, QKLayoutB(qk_b_ld)},
-                    {(Element *) scores.get(), typename QKGemmMasked::LayoutC(kScoresLd)},
-                    {(Element *) scores.get(), typename QKGemmMasked::LayoutC(kScoresLd)},
-                    {Element(scale), Element(0.0f)},
-                    {qk_max.get(), typename QKGemmMasked::LayoutN(rows_up)},
-                    {qk_sum.get(), typename QKGemmMasked::LayoutS(rows_up)},
-                    {(Element *) scores.get(), typename QKGemmMasked::LayoutSoft(kScoresLd)},
-                    0, 0, 0, 0, 0, 0, 0, m);
-                check(qk.initialize(args), "qk initialize");
-                check(qk(stream), "qk run");
-            } else {
-                QKGemm qk;
-                typename QKGemm::Arguments args(
-                    {rows_up, width, 256},
-                    1,
-                    {(Element *) q16.get(), QKLayoutA(256)},
-                    {(Element *) qk_b + (int64_t) begin * qk_b_ld, QKLayoutB(qk_b_ld)},
-                    {(Element *) scores.get(), typename QKGemm::LayoutC(kScoresLd)},
-                    {(Element *) scores.get(), typename QKGemm::LayoutC(kScoresLd)},
-                    {Element(scale), Element(0.0f)},
-                    {qk_max.get(), typename QKGemm::LayoutN(rows_up)},
-                    {qk_sum.get(), typename QKGemm::LayoutS(rows_up)},
-                    {(Element *) scores.get(), typename QKGemm::LayoutSoft(kScoresLd)},
-                    0, 0, 0, 0, 0, 0, 0,
-                    typename QKGemm::EpilogueVisitor::FattnSm70GqaMask{});
-                check(qk.initialize(args), "qk initialize");
-                check(qk(stream), "qk run");
+        cudaEvent_t fork = nullptr;
+        cudaEvent_t done[4] = {};
+        if (parallel) {
+            check(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming), "create fork event");
+            check(cudaEventRecord(fork, stream), "record fork event");
+            for (int lane = 1; lane < group; ++lane) {
+                check(cudaEventCreateWithFlags(&done[lane], cudaEventDisableTiming), "create done event");
+                check(cudaStreamWaitEvent(side_stream(ctx.device, lane), fork, 0), "wait fork event");
             }
-
-            const half * pv_v = V_head + (int64_t) begin * v_ld;
-            int pv_k = width;
-            const int width_up = (width + 31) & ~31;
-            if (width_up != width) {
-                const int pad_threads = 256;
-                const int pad_blocks = (rows_up * (width_up - width) + pad_threads - 1) / pad_threads;
-                fill_scores_pad_kernel<<<pad_blocks, pad_threads, 0, stream>>>(
-                    scores.get(), kScoresLd, rows_up, width, width_up);
-                const int v_blocks = (width_up * 256 + pad_threads - 1) / pad_threads;
-                copy_v_pad_kernel<<<v_blocks, pad_threads, 0, stream>>>(
-                    pv_v, int(v_ld), width, width_up, vpad.get());
-                pv_v = vpad.get();
-                pv_k = width_up;
-            }
-
-            const int pv_b_ld = (width_up != width) ? 256 : int(v_ld);
-            PVLauncher pv((Element *) scores.get(), kScoresLd,
-                          (Element *) pv_v,
-                          (Element *) partial.get(), rows_up, pv_k, pv_b_ld,
-                          ExpRowSumTransformA::Params{qk_max.get(), qk_sum.get(), rows});
-            pv.launch(stream);
-
-            prepare_prefix_update<<<upd_blocks, threads, 0, stream>>>(
-                qk_max.get(), qk_sum.get(), pmax.get(), psum.get(),
-                oscale.get(), bscale.get(), rows, block == 0);
-            apply_prefix_update_half2<<<pair_blocks, threads, 0, stream>>>(
-                (const half *) partial.get(), acc.get(), oscale.get(), bscale.get(), rows, block == 0);
         }
 
-        finalize_scatter_kernel<<<pack_blocks, threads, 0, stream>>>(
-            acc.get(), psum.get(), (float *) dst->data, rows, head0, gqa, d_head, d_token);
+        for (int lane = 0; lane < group; ++lane) {
+            const int head = kvh + lane;
+            cudaStream_t s = lane == 0 ? stream : side_stream(ctx.device, lane);
+
+            half  * q16_l    = q16.get()     + (size_t) lane * row_dim_stride;
+            half  * scores_l = scores.get()  + (size_t) lane * scores_stride;
+            float * qk_max_l = qk_max.get()  + (size_t) lane * stats_stride;
+            float * qk_sum_l = qk_sum.get()  + (size_t) lane * stats_stride;
+            half  * partial_l = partial.get() + (size_t) lane * row_dim_stride;
+            float * acc_l    = acc.get()     + (size_t) lane * row_dim_stride;
+            float * pmax_l   = pmax.get()    + (size_t) lane * rows_stride;
+            float * psum_l   = psum.get()    + (size_t) lane * rows_stride;
+            float * oscale_l = oscale.get()  + (size_t) lane * rows_stride;
+            float * bscale_l = bscale.get()  + (size_t) lane * rows_stride;
+            half  * vpad_l   = vpad.get()    + (size_t) lane * vpad_stride;
+
+            const int head0 = head * gqa;
+            const half * K_head = K16 + head * k_head_stride;
+            half * V_head = V16 + head * v_head_stride;
+
+            pack_q_kernel<<<pack_blocks, threads, 0, s>>>(
+                (const float *) Q->data, q16_l, q_nb1, q_nb2, head0, rows, gqa);
+
+            const Element * qk_b = (const Element *) K_head;
+            const int qk_b_ld = int(k_ld);
+            check(cudaMemsetAsync(q16_l + (size_t) rows * 256, 0,
+                                  (size_t) (rows_up - rows) * 256 * sizeof(half), s), "zero q pad");
+
+            for (int block = 0; block < blocks; ++block) {
+                const int begin = block * kBlockN;
+                const int width = int(std::min<int64_t>(kBlockN, n_kv - begin));
+
+                // A causal prefill has a fully visible prefix: skip the all-zero
+                // mask for blocks that end before the first query position.
+                const bool prefix_visible = causal && q_start > 0 && begin + width <= q_start;
+
+                typename QKGemmMasked::EpilogueVisitor::FattnSm70GqaMask m;
+                m.ptr = prefix_visible ? nullptr : (const cutlass::half_t *) mask->data;
+                m.row_stride = mask->nb[1] / sizeof(half);
+                m.n_q = int(n_q);
+                m.heads_per_group = gqa;
+                m.kv_base = begin;
+                m.aligned16 = (mask->nb[1] % 16 == 0) &&
+                              (reinterpret_cast<uintptr_t>(mask->data) % 16 == 0) &&
+                              ((begin * sizeof(half)) % 16 == 0);
+
+                // Fixed aligned LD: ragged widths (kv=17/113) must not change the
+                // row stride, CUTLASS vector loads require 8-element alignment.
+                constexpr int kScoresLd = kBlockN;
+                // The masked visitor also carries the ragged-N clamp; the unmasked
+                // one is only safe for full, 8-aligned column counts.
+                const bool use_masked_qk = m.ptr != nullptr || (width % 8) != 0;
+                if (use_masked_qk) {
+                    QKGemmMasked qk;
+                    typename QKGemmMasked::Arguments args(
+                        {rows_up, width, 256},
+                        1,
+                        {(Element *) q16_l, QKLayoutA(256)},
+                        {(Element *) qk_b + (int64_t) begin * qk_b_ld, QKLayoutB(qk_b_ld)},
+                        {(Element *) scores_l, typename QKGemmMasked::LayoutC(kScoresLd)},
+                        {(Element *) scores_l, typename QKGemmMasked::LayoutC(kScoresLd)},
+                        {Element(scale), Element(0.0f)},
+                        {qk_max_l, typename QKGemmMasked::LayoutN(rows_up)},
+                        {qk_sum_l, typename QKGemmMasked::LayoutS(rows_up)},
+                        {(Element *) scores_l, typename QKGemmMasked::LayoutSoft(kScoresLd)},
+                        0, 0, 0, 0, 0, 0, 0, m);
+                    check(qk.initialize(args), "qk initialize");
+                    check(qk(s), "qk run");
+                } else {
+                    QKGemm qk;
+                    typename QKGemm::Arguments args(
+                        {rows_up, width, 256},
+                        1,
+                        {(Element *) q16_l, QKLayoutA(256)},
+                        {(Element *) qk_b + (int64_t) begin * qk_b_ld, QKLayoutB(qk_b_ld)},
+                        {(Element *) scores_l, typename QKGemm::LayoutC(kScoresLd)},
+                        {(Element *) scores_l, typename QKGemm::LayoutC(kScoresLd)},
+                        {Element(scale), Element(0.0f)},
+                        {qk_max_l, typename QKGemm::LayoutN(rows_up)},
+                        {qk_sum_l, typename QKGemm::LayoutS(rows_up)},
+                        {(Element *) scores_l, typename QKGemm::LayoutSoft(kScoresLd)},
+                        0, 0, 0, 0, 0, 0, 0,
+                        typename QKGemm::EpilogueVisitor::FattnSm70GqaMask{});
+                    check(qk.initialize(args), "qk initialize");
+                    check(qk(s), "qk run");
+                }
+
+                const half * pv_v = V_head + (int64_t) begin * v_ld;
+                int pv_k = width;
+                const int width_up = (width + 31) & ~31;
+                if (width_up != width) {
+                    const int pad_threads = 256;
+                    const int pad_blocks = (rows_up * (width_up - width) + pad_threads - 1) / pad_threads;
+                    fill_scores_pad_kernel<<<pad_blocks, pad_threads, 0, s>>>(
+                        scores_l, kScoresLd, rows_up, width, width_up);
+                    const int v_blocks = (width_up * 256 + pad_threads - 1) / pad_threads;
+                    copy_v_pad_kernel<<<v_blocks, pad_threads, 0, s>>>(
+                        pv_v, int(v_ld), width, width_up, vpad_l);
+                    pv_v = vpad_l;
+                    pv_k = width_up;
+                }
+
+                const int pv_b_ld = (width_up != width) ? 256 : int(v_ld);
+                PVLauncher pv((Element *) scores_l, kScoresLd,
+                              (Element *) pv_v,
+                              (Element *) partial_l, rows_up, pv_k, pv_b_ld,
+                              ExpRowSumTransformA::Params{qk_max_l, qk_sum_l, rows});
+                pv.launch(s);
+
+                prepare_prefix_update<<<upd_blocks, threads, 0, s>>>(
+                    qk_max_l, qk_sum_l, pmax_l, psum_l,
+                    oscale_l, bscale_l, rows, block == 0);
+                apply_prefix_update_half2<<<pair_blocks, threads, 0, s>>>(
+                    (const half *) partial_l, acc_l, oscale_l, bscale_l, rows, block == 0);
+            }
+
+            finalize_scatter_kernel<<<pack_blocks, threads, 0, s>>>(
+                acc_l, psum_l, (float *) dst->data, rows, head0, gqa, d_head, d_token);
+
+            if (lane > 0) {
+                check(cudaEventRecord(done[lane], s), "record done event");
+            }
+        }
+
+        if (parallel) {
+            for (int lane = 1; lane < group; ++lane) {
+                check(cudaStreamWaitEvent(stream, done[lane], 0), "wait done event");
+                check(cudaEventDestroy(done[lane]), "destroy done event");
+            }
+            check(cudaEventDestroy(fork), "destroy fork event");
+        }
     }
 }
