@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -923,6 +924,20 @@ static jstring native_list_models(JNIEnv * env, jobject, jlong handle) {
     return utf8_to_jstring(env, buf.c_str());
 }
 
+static jstring native_list_devices(JNIEnv * env, jobject, jlong handle) {
+    size_t sz = 2048;
+    std::string buf(sz, '\0');
+    int rc = le_engine_list_devices(engine_from_handle(handle), buf.data(), &sz);
+    if (rc == LE_ERROR_BUFFER_TOO_SMALL) {
+        buf.resize(sz);
+        rc = le_engine_list_devices(engine_from_handle(handle), buf.data(), &sz);
+    }
+    if (rc != LE_OK) {
+        return nullptr;
+    }
+    return utf8_to_jstring(env, buf.c_str());
+}
+
 // HTTP frontend
 
 static jstring native_http_start(JNIEnv * env, jobject, jlong handle, jstring config_json) {
@@ -953,6 +968,18 @@ static jstring native_http_get_info(JNIEnv * env, jobject, jlong handle) {
     return utf8_to_jstring(env, buf.c_str());
 }
 
+static jboolean native_set_hexagon_lib_dir(JNIEnv * env, jobject, jstring path) {
+    if (path == nullptr) {
+        return JNI_FALSE;
+    }
+    const std::string p = jstring_to_utf8(env, path);
+#ifdef _WIN32
+    return _putenv_s("GGML_HEXAGON_LIBHTP_DIR", p.c_str()) == 0 ? JNI_TRUE : JNI_FALSE;
+#else
+    return setenv("GGML_HEXAGON_LIBHTP_DIR", p.c_str(), 1) == 0 ? JNI_TRUE : JNI_FALSE;
+#endif
+}
+
 static const JNINativeMethod g_methods[] = {
     {"nativeCreate",         "(IZI)J",                                                                     (void *) native_create},
     {"nativeDestroy",        "(J)V",                                                                       (void *) native_destroy},
@@ -963,6 +990,7 @@ static const JNINativeMethod g_methods[] = {
     {"nativeUnloadModel",    "(JLjava/lang/String;)I",                                                      (void *) native_unload_model},
     {"nativeGetModelInfo",   "(JLjava/lang/String;)Ljava/lang/String;",                                     (void *) native_get_model_info},
     {"nativeListModels",     "(J)Ljava/lang/String;",                                                       (void *) native_list_models},
+    {"nativeListDevices",    "(J)Ljava/lang/String;",                                                       (void *) native_list_devices},
     {"nativeSetModelStateListener", "(JLcom/ggml/llama/embed/NativeModelStateCallback;)V",                 (void *) native_set_model_state_listener},
     {"nativeRequest",        "(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Lcom/ggml/llama/embed/RequestListener;)J", (void *) native_request},
     {"nativeRequestCancel",  "(J)V",                                                                       (void *) native_request_cancel},
@@ -971,6 +999,7 @@ static const JNINativeMethod g_methods[] = {
     {"nativeHttpStart",      "(JLjava/lang/String;)Ljava/lang/String;",                                     (void *) native_http_start},
     {"nativeHttpStop",       "(J)V",                                                                       (void *) native_http_stop},
     {"nativeHttpGetInfo",    "(J)Ljava/lang/String;",                                                       (void *) native_http_get_info},
+    {"nativeSetHexagonLibDir", "(Ljava/lang/String;)Z",                                                     (void *) native_set_hexagon_lib_dir},
 };
 
 } // namespace

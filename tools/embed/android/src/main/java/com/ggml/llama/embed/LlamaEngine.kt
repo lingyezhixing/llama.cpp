@@ -1,5 +1,7 @@
 package com.ggml.llama.embed
 
+import android.content.Context
+import android.os.Build
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -10,6 +12,7 @@ import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -169,6 +172,16 @@ class LlamaEngine private constructor(private val handle: Long) : AutoCloseable 
     }
 
     /**
+     * JSON array of available compute devices, e.g.
+     * [{"name":"CPU","description":"...","type":"cpu",...},{"name":"Vulkan0",...},{"name":"HTP0",...}].
+     * Names can be passed in the model config "devices" array.
+     */
+    fun listDevices(): String {
+        checkOpen()
+        return NativeBridge.nativeListDevices(handle) ?: "[]"
+    }
+
+    /**
      * Submit an in-process request using a llama-server route path and JSON body.
      * modelId selects a model by id or alias; null is allowed when exactly one model is loaded.
      */
@@ -301,11 +314,58 @@ class LlamaEngine private constructor(private val handle: Long) : AutoCloseable 
     }
 
     companion object {
+        private const val HEXAGON_ASSET_DIR = "hexagon"
+        private const val HEXAGON_ASSET_VERSION = "b13689"
+
+        // Copy the HTP DSP skeletons out of the AAR assets so the prebuilt Hexagon backend can
+        // open them from a real filesystem path regardless of the APK native-lib packaging mode.
+        private fun prepareHexagon(context: Context) {
+            if (!Build.SUPPORTED_ABIS.contains("arm64-v8a")) {
+                return
+            }
+            val assets = context.assets
+            val names = try {
+                assets.list(HEXAGON_ASSET_DIR)
+            } catch (_: Throwable) {
+                null
+            } ?: return
+            if (names.isEmpty()) {
+                return
+            }
+            val dstDir = File(context.filesDir, "hexagon")
+            val marker = File(dstDir, ".version")
+            if (marker.isFile && marker.readText() == HEXAGON_ASSET_VERSION &&
+                names.any { it.endsWith(".so") && File(dstDir, it).isFile }
+            ) {
+                NativeBridge.nativeSetHexagonLibDir(dstDir.absolutePath)
+                return
+            }
+            dstDir.mkdirs()
+            for (name in names) {
+                if (!name.endsWith(".so")) {
+                    continue
+                }
+                val dst = File(dstDir, name)
+                assets.open("$HEXAGON_ASSET_DIR/$name").use { input ->
+                    dst.outputStream().use { output -> input.copyTo(output) }
+                }
+            }
+            marker.writeText(HEXAGON_ASSET_VERSION)
+            NativeBridge.nativeSetHexagonLibDir(dstDir.absolutePath)
+        }
+
+        /**
+         * Pass a Context (for example applicationContext) so the Hexagon NPU backend can
+         * extract its DSP skeleton libraries from the AAR assets before loading a model.
+         * Without a Context CPU and Vulkan still work, but HTP devices cannot open a session.
+         */
         fun create(
+            context: Context? = null,
             verbosity: Int = 3,
             logToStderr: Boolean = false,
             requestThreads: Int = 0,
         ): LlamaEngine {
+            context?.let { prepareHexagon(it) }
             val handle = NativeBridge.nativeCreate(verbosity, logToStderr, requestThreads)
             if (handle == 0L) {
                 throw LlamaException("failed to create engine (only one engine per process is allowed)")

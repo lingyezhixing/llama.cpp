@@ -2,6 +2,10 @@
 
 #include "embed-internal.h"
 
+#include "ggml-backend.h"
+
+#include <cctype>
+#include <cstring>
 #include <filesystem>
 
 bool cfg_get_int(const json & j, const char * key, int & out, std::string & err) {
@@ -363,6 +367,62 @@ int parse_model_config(
                 }
             }
             p.lora_adapters.push_back(std::move(info));
+        }
+    }
+
+    // compute device selection
+    if (cfg.contains("devices")) {
+        const json & arr = cfg.at("devices");
+        if (!arr.is_array()) {
+            err = "field 'devices' must be an array of strings";
+            return LE_ERROR_INVALID_ARGUMENT;
+        }
+        std::string available;
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            const ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (!available.empty()) {
+                available += ", ";
+            }
+            available += ggml_backend_dev_name(dev);
+        }
+        for (size_t i = 0; i < arr.size(); i++) {
+            if (!arr.at(i).is_string()) {
+                err = "field 'devices' must contain only strings";
+                return LE_ERROR_INVALID_ARGUMENT;
+            }
+            const std::string name = arr.at(i).get<std::string>();
+            ggml_backend_dev_t found = nullptr;
+            for (size_t d = 0; d < ggml_backend_dev_count(); d++) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(d);
+                auto iequals = [](const std::string & a, const char * b) {
+                    if (b == nullptr) {
+                        return false;
+                    }
+                    const size_t n = std::strlen(b);
+                    if (a.size() != n) {
+                        return false;
+                    }
+                    for (size_t k = 0; k < n; k++) {
+                        if (std::tolower((unsigned char) a[k]) != std::tolower((unsigned char) b[k])) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                if (iequals(name, ggml_backend_dev_name(dev)) || iequals(name, ggml_backend_dev_description(dev))) {
+                    found = dev;
+                    break;
+                }
+            }
+            if (found == nullptr) {
+                err = "unknown device '" + name + "' (available: " + available + ")";
+                return LE_ERROR_INVALID_ARGUMENT;
+            }
+            p.devices.push_back(found);
+        }
+        if (!p.devices.empty()) {
+            // llama_model_load expects a NULL-terminated device list
+            p.devices.push_back(nullptr);
         }
     }
 

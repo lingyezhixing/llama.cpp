@@ -190,6 +190,7 @@ static std::string make_load_json(const load_args & a) {
     cfg["n_gpu_layers"] = a.gpu_layers;
     cfg["n_parallel"] = 1;
     cfg["flash_attn"] = "auto";
+    cfg["devices"] = common_json::array({common_json("CPU")});
 
     common_json sampling = common_json::object();
     sampling["temperature"] = 0.1;
@@ -805,6 +806,10 @@ int main(int argc, char ** argv) {
     {
         char buf[65536];
         size_t sz = sizeof(buf);
+        if (le_engine_list_devices(engine, buf, &sz) == LE_OK) {
+            std::printf("[devices] %s\n", buf);
+        }
+        sz = sizeof(buf);
         if (le_engine_list_models(engine, buf, &sz) == LE_OK) {
             std::printf("[models] %s\n", buf);
         }

@@ -125,6 +125,8 @@ LE_API void le_engine_destroy(le_engine * engine);
 //   "image_min_tokens" int, "image_max_tokens" int, "mtmd_batch_max_tokens" int
 //   "video_fps"      float, default 4.0
 //   "lora"           array of {"path": string, "scale": float} (scale defaults to 1.0)
+//   "devices"        array of device names (for example "CPU", "Vulkan0", "HTP0"), optional;
+//                    use le_engine_list_devices() to discover names
 //
 // Returns a le_status. On failure, error_buf (if non-null) receives a null-terminated message.
 LE_API int le_engine_load_model(
@@ -180,6 +182,11 @@ LE_API int le_engine_get_model_info(le_engine * engine, const char * model_id, c
 
 // Write a JSON array of loaded models (id, state) into buf, same buffer convention as above.
 LE_API int le_engine_list_models(le_engine * engine, char * buf, size_t * buf_size);
+
+// Write a JSON array of available compute devices into buf, same buffer convention as above.
+// Each entry: {"name":..., "description":..., "type":"cpu"|"gpu"|"igpu"|"accel"|"meta"|"unknown",
+// "memory_free":bytes, "memory_total":bytes}.
+LE_API int le_engine_list_devices(le_engine * engine, char * buf, size_t * buf_size);
 
 // Start an optional HTTP frontend exposing the OpenAI-compatible routes to other apps on this
 // device (for example a browser extension). Requests are dispatched in-process to the matching

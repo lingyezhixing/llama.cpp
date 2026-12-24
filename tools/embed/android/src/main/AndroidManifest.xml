@@ -1,3 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Allow the prebuilt Hexagon backend to open the vendor DSP RPC driver on Snapdragon devices. -->
+        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
+    </application>
 </manifest>

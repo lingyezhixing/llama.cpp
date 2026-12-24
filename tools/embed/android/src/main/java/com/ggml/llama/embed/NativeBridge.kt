@@ -21,6 +21,7 @@ internal object NativeBridge {
     external fun nativeUnloadModel(engine: Long, modelId: String): Int
     external fun nativeGetModelInfo(engine: Long, modelId: String): String?
     external fun nativeListModels(engine: Long): String?
+    external fun nativeListDevices(engine: Long): String?
 
     external fun nativeSetModelStateListener(engine: Long, listener: NativeModelStateCallback?)
 
@@ -39,4 +40,6 @@ internal object NativeBridge {
     external fun nativeHttpStart(engine: Long, configJson: String): String?
     external fun nativeHttpStop(engine: Long)
     external fun nativeHttpGetInfo(engine: Long): String?
+
+    external fun nativeSetHexagonLibDir(path: String): Boolean
 }

@@ -2,6 +2,8 @@
 
 #include "embed-internal.h"
 
+#include "ggml-backend.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -872,6 +874,38 @@ int le_engine_list_models(le_engine * engine, char * buf, size_t * buf_size) {
                 {"aliases", aliases},
             });
         }
+    }
+    return write_buffer(arr.dump(), buf, buf_size);
+}
+
+int le_engine_list_devices(le_engine * engine, char * buf, size_t * buf_size) {
+    if (!engine || !buf_size) {
+        return LE_ERROR_INVALID_ARGUMENT;
+    }
+
+    json arr = json::array();
+    const size_t n_devices = ggml_backend_dev_count();
+    for (size_t i = 0; i < n_devices; i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const char * type = "unknown";
+        switch (ggml_backend_dev_type(dev)) {
+            case GGML_BACKEND_DEVICE_TYPE_CPU:   type = "cpu";   break;
+            case GGML_BACKEND_DEVICE_TYPE_GPU:   type = "gpu";   break;
+            case GGML_BACKEND_DEVICE_TYPE_IGPU:  type = "igpu";  break;
+            case GGML_BACKEND_DEVICE_TYPE_ACCEL: type = "accel"; break;
+            case GGML_BACKEND_DEVICE_TYPE_META:  type = "meta";  break;
+            default: break;
+        }
+        size_t free_mem = 0;
+        size_t total_mem = 0;
+        ggml_backend_dev_memory(dev, &free_mem, &total_mem);
+        arr.push_back({
+            {"name",        ggml_backend_dev_name(dev)},
+            {"description", ggml_backend_dev_description(dev)},
+            {"type",        type},
+            {"memory_free",  (unsigned long long) free_mem},
+            {"memory_total", (unsigned long long) total_mem},
+        });
     }
     return write_buffer(arr.dump(), buf, buf_size);
 }
