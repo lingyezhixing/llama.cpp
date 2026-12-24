@@ -19,6 +19,8 @@ Layout:
 - `embed-engine.cpp`: engine lifetime, model instances, in-process requests, C ABI
 - `embed-http.cpp`: optional HTTP frontend and its C ABI
 - `embed-test.cpp`: desktop test harness (`llama-embed-test`)
+- `jni/embed_jni.cpp`: JNI bridge (Registers natives on `com.ggml.llama.embed.NativeBridge`)
+- `android/`: Android library Gradle project with the Kotlin API
 
 ## Build on Windows (MSVC)
 
@@ -52,10 +54,61 @@ The harness checks:
 - second model instance load / request / unload (when `--multi` is given)
 - unknown model error, unload while a request is in flight, repeated unload
 
+## Android library
+
+`tools/embed/android` is a standalone Gradle library module:
+
+- Kotlin API in package `com.ggml.llama.embed`: `LlamaEngine`, `LlamaRequest`,
+  `ProgressListener`, `RequestListener`
+- Native code builds one `libllama_embed.so` per ABI (all llama.cpp dependencies are static),
+  for `arm64-v8a` and `x86_64`, with 16 KB page size alignment
+- Uses NDK 29.0.13113456 and CMake 3.31.6; CPU backend, OpenMP and KleidiAI are off for now
+
+Build:
+
+```sh
+cd tools/embed/android
+./gradlew assembleRelease
+```
+
+or open `tools/embed/android` as a library module in Android Studio. The AAR is written to
+`tools/embed/android/build/outputs/aar/`.
+
+Minimal Kotlin usage:
+
+```kotlin
+val engine = LlamaEngine.create(verbosity = 2, logToStderr = false)
+engine.loadModel("""{"id":"test","model":"/path/to/model.gguf","mmproj":"/path/to/mmproj.gguf","n_ctx":2048,"n_threads":4}""")
+
+val req = engine.chat("test", chatRequestBodyJson, object : RequestListener {
+    override fun onHeaders(status: Int, contentType: String?) {}
+    override fun onData(data: ByteArray) { /* SSE chunk bytes */ }
+    override fun onDone(status: Int, canceled: Boolean) {}
+    override fun onError(status: Int, message: String) {}
+})
+req.await()
+req.close()
+
+engine.startHttp("""{"host":"127.0.0.1","port":0,"api_key":"secret"}""")
+val info = engine.httpInfo()
+engine.stopHttp()
+engine.unloadModel("test")
+engine.close()
+```
+
+Notes:
+
+- Only one `LlamaEngine` may exist per process. Create it once and close it when done.
+- All calls block the calling thread except the listener callbacks; call them off the main thread.
+- Listener callbacks run on the native request thread. Do not call `LlamaRequest.close()` from
+  inside a listener callback.
+- The HTTP frontend binds a local socket; the app must hold `android.permission.INTERNET`.
+  Keeping the HTTP frontend alive in background requires the app's own foreground service.
+- Native log output currently goes to stderr/stdout, not logcat.
+
 ## Current limitations / next steps
 
-- No JNI / Android build target yet; the C ABI is ready for a thin JNI wrapper.
 - One OS thread per in-process request; replace with a pool if request concurrency grows.
-- HTTP frontend is Windows-desktop tested; Android will need the app's foreground service for background serving.
+- Android build is CPU-only so far (no KleidiAI/OpenMP/Vulkan tuning yet).
 - No model aliases beyond the model id yet, no LoRA hot swap, no idle sleep / context checkpoint controls exposed.
 - `server-context` is an internal llama.cpp layer; keep the glue code thin and expect adaptation work when syncing upstream.
