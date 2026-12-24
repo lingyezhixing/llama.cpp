@@ -25,6 +25,7 @@ extern "C" {
 
 typedef struct le_engine  le_engine;
 typedef struct le_request le_request;
+typedef struct le_load_op le_load_op;
 
 typedef enum le_status {
     LE_OK = 0,
@@ -62,10 +63,24 @@ typedef void (*le_event_cb)(const le_event * event, void * user_data);
 // stage is a short utf-8 name ("text_model", "mmproj_model", "ready", ...), progress is 0..1
 typedef void (*le_progress_cb)(const char * stage, float progress, void * user_data);
 
+typedef enum le_log_level {
+    LE_LOG_LEVEL_DEBUG = 1,
+    LE_LOG_LEVEL_INFO  = 2,
+    LE_LOG_LEVEL_WARN  = 3,
+    LE_LOG_LEVEL_ERROR = 4,
+    LE_LOG_LEVEL_CONT  = 5,
+} le_log_level;
+
+// Called from the engine log worker thread for every log message. message is utf-8.
+typedef void (*le_log_cb)(int level, const char * message, void * user_data);
+
 typedef struct le_engine_config {
     unsigned int struct_size; // sizeof(le_engine_config), 0 also accepted
     int          verbosity;   // 0..5, default 3 (info)
-    int          log_to_stderr; // default 1, set to 0 to silence logs
+    int          log_to_stderr; // default 1, set to 0 to disable stdout/stderr output
+    le_log_cb    log_cb;        // optional sink, called in addition to stdout/stderr
+    void *       log_user_data;
+    int          request_threads; // request worker pool size, 0 = default (4), clamped to 1..32
 } le_engine_config;
 
 // Create the process-wide engine. Only one engine may exist at a time; returns NULL if one exists
@@ -98,6 +113,18 @@ LE_API void le_engine_destroy(le_engine * engine);
 //   "use_jinja"      bool, default true
 //   "fit"            bool, default false
 //   "warmup"         bool, default true
+//   "aliases"        array of strings, extra names accepted by requests/models lookup
+//   "default_sampling" object, defaults for requests that do not specify a value:
+//                    temperature, top_k, top_p, min_p, top_n_sigma, xtc_probability,
+//                    xtc_threshold, typical_p, dynatemp_range, dynatemp_exponent,
+//                    repeat_last_n, repeat_penalty, frequency_penalty, presence_penalty,
+//                    dry_multiplier, dry_base, dry_allowed_length, dry_penalty_last_n,
+//                    mirostat, mirostat_tau, mirostat_eta, adaptive_target, adaptive_decay,
+//                    seed, n_probs, min_keep, ignore_eos
+//   "mmproj_use_gpu" bool, default true (when mmproj is set)
+//   "image_min_tokens" int, "image_max_tokens" int, "mtmd_batch_max_tokens" int
+//   "video_fps"      float, default 4.0
+//   "lora"           array of {"path": string, "scale": float} (scale defaults to 1.0)
 //
 // Returns a le_status. On failure, error_buf (if non-null) receives a null-terminated message.
 LE_API int le_engine_load_model(
@@ -108,9 +135,44 @@ LE_API int le_engine_load_model(
         char * error_buf,
         size_t error_buf_size);
 
+// Asynchronous load: returns a handle immediately and loads on a worker thread. Loading is
+// serialized with other loads/unloads. done_cb is called once with the final status/error
+// (error may be NULL). Cancel is best-effort: a queued load stops before starting; an active load
+// cannot interrupt llama_model_load and reports LE_ERROR_CANCELLED after unpacking/unloading.
+// Release every le_load_op with le_load_op_destroy() before calling le_engine_destroy().
+typedef void (*le_load_done_cb)(int status, const char * error, void * user_data);
+
+LE_API le_load_op * le_engine_load_model_async(
+        le_engine * engine,
+        const char * config_json,
+        le_progress_cb progress_cb,
+        void * progress_user_data,
+        le_load_done_cb done_cb,
+        void * done_user_data);
+
+LE_API void le_load_op_cancel(le_load_op * op);
+LE_API int  le_load_op_wait(le_load_op * op, int timeout_ms);
+// Cancel (if still running), join the load thread and free the handle.
+LE_API void le_load_op_destroy(le_load_op * op);
+
 // Unload a model synchronously: rejects new requests, cancels in-flight requests and waits until
 // they finish, then frees the model and its context. Returns LE_ERROR_NOT_FOUND for an unknown id.
 LE_API int le_engine_unload_model(le_engine * engine, const char * model_id);
+
+// Model lifecycle states reported by le_model_state_cb.
+typedef enum le_model_state {
+    LE_MODEL_STATE_LOADING   = 1,
+    LE_MODEL_STATE_READY     = 2,
+    LE_MODEL_STATE_UNLOADING = 3,
+    LE_MODEL_STATE_UNLOADED  = 4,
+    LE_MODEL_STATE_ERROR     = 5,
+} le_model_state;
+
+// Called on state changes from arbitrary threads. error is non-NULL for LE_MODEL_STATE_ERROR.
+typedef void (*le_model_state_cb)(const char * model_id, int state, int status, const char * error, void * user_data);
+
+// Register an engine-wide model state callback (replaces the previous one). Pass NULL to clear.
+LE_API int le_engine_set_model_state_callback(le_engine * engine, le_model_state_cb cb, void * user_data);
 
 // Write model info JSON into buf. *buf_size is in/out: capacity in, required size (including NUL)
 // out. Returns LE_OK, or LE_ERROR_BUFFER_TOO_SMALL when the buffer is too small.
@@ -143,10 +205,10 @@ LE_API void le_engine_http_stop(le_engine * engine);
 LE_API int le_engine_http_get_info(le_engine * engine, char * buf, size_t * buf_size);
 
 // Submit an in-process request using the same path and JSON body as the llama-server routes
-// (for example "/v1/chat/completions"). The request runs on a background thread; events are
-// delivered to cb on that thread in order: HEADERS, DATA..., DONE.
+// (for example "/v1/chat/completions"). The request runs on the engine request worker pool; events
+// are delivered to cb on a worker thread in order: HEADERS, DATA..., DONE.
 //
-// model_id selects the model instance. NULL or "" selects the only loaded model.
+// model_id selects the model instance by id or alias. NULL or "" selects the only loaded model.
 // The returned handle must be released with le_request_destroy(). On invalid arguments NULL is
 // returned.
 LE_API le_request * le_engine_request(
@@ -161,11 +223,11 @@ LE_API le_request * le_engine_request(
 // DONE with canceled = 1.
 LE_API void le_request_cancel(le_request * request);
 
-// Wait until the request emits DONE and its background thread has finished.
-// timeout_ms < 0 blocks indefinitely. Returns LE_OK or LE_ERROR_TIMEOUT.
+// Wait until the request emits DONE. timeout_ms < 0 blocks indefinitely.
+// Returns LE_OK or LE_ERROR_TIMEOUT.
 LE_API int le_request_wait(le_request * request, int timeout_ms);
 
-// Cancel (if still running), join the worker thread and free the handle.
+// Cancel (if still running), wait for DONE and free the handle.
 // Must not be called from inside the request callback.
 LE_API void le_request_destroy(le_request * request);
 

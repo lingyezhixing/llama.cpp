@@ -114,26 +114,22 @@ struct HttpServerState {
     }
 
     bool select_model(const std::string & model_id, std::shared_ptr<ModelInstance> & out, httplib::Response & res) {
-        std::lock_guard<std::mutex> lock(engine->mu);
         if (!model_id.empty()) {
-            auto it = engine->models.find(model_id);
-            if (it == engine->models.end()) {
+            out = find_model(engine, model_id);
+            if (!out) {
                 set_error(res, "model not found: " + model_id, ERROR_TYPE_NOT_FOUND);
                 return false;
             }
-            out = it->second;
             return true;
         }
-        if (engine->models.size() == 1) {
-            out = engine->models.begin()->second;
-            return true;
-        }
-        if (engine->models.empty()) {
-            set_error(res, "no model loaded", ERROR_TYPE_UNAVAILABLE);
+        int status = 0;
+        std::string error;
+        out = find_default_model(engine, status, error);
+        if (!out) {
+            set_error(res, error, status == 400 ? ERROR_TYPE_INVALID_REQUEST : ERROR_TYPE_UNAVAILABLE);
             return false;
         }
-        set_error(res, "multiple models loaded, specify \"model\" in the request", ERROR_TYPE_INVALID_REQUEST);
-        return false;
+        return true;
     }
 
     void handle_models(httplib::Response & res) {

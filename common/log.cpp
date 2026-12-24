@@ -197,6 +197,9 @@ private:
     bool timestamps;
     bool running;
 
+    common_log_cb cb = nullptr;
+    void * cb_ud = nullptr;
+
     int64_t t_start;
 
     // queue of entries
@@ -207,6 +210,9 @@ private:
     bool print_entry(const common_log_entry & e) const {
         if (e.is_end) return true;
 
+        if (cb) {
+            cb(e.level, e.msg.data(), cb_ud);
+        }
         if (stdo) {
             e.print();
         }
@@ -412,6 +418,15 @@ public:
         resume();
     }
 
+    void set_callback(common_log_cb cb, void * user_data) {
+        pause();
+
+        this->cb = cb;
+        this->cb_ud = user_data;
+
+        resume();
+    }
+
     bool get_colors() const {
         return colors;
     }
@@ -511,6 +526,10 @@ void common_log_set_file(struct common_log * log, const char * file) {
 
 void common_log_set_stdo(struct common_log * log, bool enabled) {
     log->set_stdo(enabled);
+}
+
+void common_log_set_callback(struct common_log * log, common_log_cb cb, void * user_data) {
+    log->set_callback(cb, user_data);
 }
 
 void common_log_set_colors(struct common_log * log, log_colors colors) {

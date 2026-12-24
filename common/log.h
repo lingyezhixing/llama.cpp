@@ -93,6 +93,10 @@ void common_log_add(struct common_log * log, enum ggml_log_level level, const ch
 
 void common_log_set_file      (struct common_log * log, const char * file); // not thread-safe
 void common_log_set_stdo      (struct common_log * log, bool enabled);      // whether to output to stdout/stderr
+
+typedef void (*common_log_cb)(enum ggml_log_level level, const char * text, void * user_data);
+// called from the log worker thread for every entry, in addition to stdout/file sinks; not thread-safe
+void common_log_set_callback  (struct common_log * log, common_log_cb cb, void * user_data);
 void common_log_set_colors    (struct common_log * log, log_colors colors); // not thread-safe
 bool common_log_get_colors    (struct common_log * log);                    // whether colors are enabled
 void common_log_set_prefix    (struct common_log * log, bool prefix);       // whether to output prefix to each log

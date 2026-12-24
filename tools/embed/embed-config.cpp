@@ -17,6 +17,19 @@ bool cfg_get_int(const json & j, const char * key, int & out, std::string & err)
     return true;
 }
 
+bool cfg_get_float(const json & j, const char * key, float & out, std::string & err) {
+    if (!j.contains(key)) {
+        return true;
+    }
+    const json & v = j.at(key);
+    if (!v.is_number()) {
+        err = std::string("field '") + key + "' must be a number";
+        return false;
+    }
+    out = (float) v.get<double>();
+    return true;
+}
+
 bool cfg_get_bool(const json & j, const char * key, bool & out, std::string & err) {
     if (!j.contains(key)) {
         return true;
@@ -74,6 +87,91 @@ static bool parse_cache_type(const json & j, const char * key, ggml_type & out, 
         return false;
     }
     out = type;
+    return true;
+}
+
+static bool parse_default_sampling(const json & obj, common_params_sampling & s, std::string & err) {
+    if (!obj.is_object()) {
+        err = "field 'default_sampling' must be an object";
+        return false;
+    }
+
+    auto get_float = [&](const char * key, float & dst, uint64_t bit = 0) -> bool {
+        if (!obj.contains(key)) {
+            return true;
+        }
+        const json & v = obj.at(key);
+        if (!v.is_number()) {
+            err = std::string("default_sampling.") + key + " must be a number";
+            return false;
+        }
+        dst = (float) v.get<double>();
+        s.user_sampling_config |= bit;
+        return true;
+    };
+    auto get_int = [&](const char * key, int32_t & dst, uint64_t bit = 0) -> bool {
+        if (!obj.contains(key)) {
+            return true;
+        }
+        const json & v = obj.at(key);
+        if (!v.is_number_integer()) {
+            err = std::string("default_sampling.") + key + " must be an integer";
+            return false;
+        }
+        dst = v.get<int>();
+        s.user_sampling_config |= bit;
+        return true;
+    };
+    auto get_bool = [&](const char * key, bool & dst) -> bool {
+        if (!obj.contains(key)) {
+            return true;
+        }
+        const json & v = obj.at(key);
+        if (!v.is_boolean()) {
+            err = std::string("default_sampling.") + key + " must be a boolean";
+            return false;
+        }
+        dst = v.get<bool>();
+        return true;
+    };
+
+    using cfg_t = common_params_sampling_config;
+
+    if (!get_float("temperature", s.temp, cfg_t::COMMON_PARAMS_SAMPLING_CONFIG_TEMP)) return false;
+    if (!get_int("top_k", s.top_k, cfg_t::COMMON_PARAMS_SAMPLING_CONFIG_TOP_K)) return false;
+    if (!get_float("top_p", s.top_p, cfg_t::COMMON_PARAMS_SAMPLING_CONFIG_TOP_P)) return false;
+    if (!get_float("min_p", s.min_p, cfg_t::COMMON_PARAMS_SAMPLING_CONFIG_MIN_P)) return false;
+    if (!get_float("top_n_sigma", s.top_n_sigma)) return false;
+    if (!get_float("xtc_probability", s.xtc_probability, cfg_t::COMMON_PARAMS_SAMPLING_CONFIG_XTC_PROBABILITY)) return false;
+    if (!get_float("xtc_threshold", s.xtc_threshold, cfg_t::COMMON_PARAMS_SAMPLING_CONFIG_XTC_THRESHOLD)) return false;
+    if (!get_float("typical_p", s.typ_p)) return false;
+    if (!get_float("dynatemp_range", s.dynatemp_range)) return false;
+    if (!get_float("dynatemp_exponent", s.dynatemp_exponent)) return false;
+    if (!get_int("repeat_last_n", s.penalty_last_n, cfg_t::COMMON_PARAMS_SAMPLING_CONFIG_PENALTY_LAST_N)) return false;
+    if (!get_float("repeat_penalty", s.penalty_repeat, cfg_t::COMMON_PARAMS_SAMPLING_CONFIG_PENALTY_REPEAT)) return false;
+    if (!get_float("frequency_penalty", s.penalty_freq)) return false;
+    if (!get_float("presence_penalty", s.penalty_present)) return false;
+    if (!get_float("dry_multiplier", s.dry_multiplier)) return false;
+    if (!get_float("dry_base", s.dry_base)) return false;
+    if (!get_int("dry_allowed_length", s.dry_allowed_length)) return false;
+    if (!get_int("dry_penalty_last_n", s.dry_penalty_last_n)) return false;
+    if (!get_int("mirostat", s.mirostat, cfg_t::COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT)) return false;
+    if (!get_float("mirostat_tau", s.mirostat_tau, cfg_t::COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT_TAU)) return false;
+    if (!get_float("mirostat_eta", s.mirostat_eta, cfg_t::COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT_ETA)) return false;
+    if (!get_float("adaptive_target", s.adaptive_target)) return false;
+    if (!get_float("adaptive_decay", s.adaptive_decay)) return false;
+    if (!get_int("n_probs", s.n_probs)) return false;
+    if (!get_int("min_keep", s.min_keep)) return false;
+    if (!get_bool("ignore_eos", s.ignore_eos)) return false;
+    if (obj.contains("seed")) {
+        const json & v = obj.at("seed");
+        if (!v.is_number_integer()) {
+            err = "default_sampling.seed must be an integer";
+            return false;
+        }
+        const long long seed = v.get<long long>();
+        s.seed = seed < 0 ? LLAMA_DEFAULT_SEED : (uint32_t) seed;
+    }
     return true;
 }
 
@@ -180,6 +278,93 @@ int parse_model_config(
 
     if (!parse_cache_type(cfg, "cache_type_k", p.cache_type_k, err)) return LE_ERROR_INVALID_ARGUMENT;
     if (!parse_cache_type(cfg, "cache_type_v", p.cache_type_v, err)) return LE_ERROR_INVALID_ARGUMENT;
+
+    // aliases: extra names accepted by model lookup and exposed in /models
+    if (cfg.contains("aliases")) {
+        const json & arr = cfg.at("aliases");
+        if (!arr.is_array()) {
+            err = "field 'aliases' must be an array of strings";
+            return LE_ERROR_INVALID_ARGUMENT;
+        }
+        for (size_t i = 0; i < arr.size(); i++) {
+            if (!arr.at(i).is_string()) {
+                err = "field 'aliases' must contain only strings";
+                return LE_ERROR_INVALID_ARGUMENT;
+            }
+            const std::string alias = arr.at(i).get<std::string>();
+            if (alias.empty()) {
+                err = "field 'aliases' must not contain empty strings";
+                return LE_ERROR_INVALID_ARGUMENT;
+            }
+            p.model_alias.insert(alias);
+        }
+    }
+
+    // default sampling parameters for requests that do not override them
+    if (cfg.contains("default_sampling")) {
+        if (!parse_default_sampling(cfg.at("default_sampling"), p.sampling, err)) {
+            return LE_ERROR_INVALID_ARGUMENT;
+        }
+    }
+
+    // multimodal options
+    if (!cfg_get_bool(cfg, "mmproj_use_gpu", p.mmproj_use_gpu, err)) return LE_ERROR_INVALID_ARGUMENT;
+    if (!cfg_get_int(cfg, "image_min_tokens", p.image_min_tokens, err)) return LE_ERROR_INVALID_ARGUMENT;
+    if (!cfg_get_int(cfg, "image_max_tokens", p.image_max_tokens, err)) return LE_ERROR_INVALID_ARGUMENT;
+    if (!cfg_get_int(cfg, "mtmd_batch_max_tokens", p.mtmd_batch_max_tokens, err)) return LE_ERROR_INVALID_ARGUMENT;
+    if (!cfg_get_float(cfg, "video_fps", p.video_fps, err)) return LE_ERROR_INVALID_ARGUMENT;
+
+    if (p.image_min_tokens > 0 && p.image_max_tokens > 0 && p.image_min_tokens > p.image_max_tokens) {
+        err = "field 'image_min_tokens' must not exceed 'image_max_tokens'";
+        return LE_ERROR_INVALID_ARGUMENT;
+    }
+    if (p.mtmd_batch_max_tokens < 1) {
+        err = "field 'mtmd_batch_max_tokens' must be >= 1";
+        return LE_ERROR_INVALID_ARGUMENT;
+    }
+    if (p.video_fps <= 0.0f) {
+        err = "field 'video_fps' must be > 0";
+        return LE_ERROR_INVALID_ARGUMENT;
+    }
+
+    // LoRA adapters loaded with the model
+    if (cfg.contains("lora")) {
+        const json & arr = cfg.at("lora");
+        if (!arr.is_array()) {
+            err = "field 'lora' must be an array";
+            return LE_ERROR_INVALID_ARGUMENT;
+        }
+        for (size_t i = 0; i < arr.size(); i++) {
+            const json & item = arr.at(i);
+            common_adapter_lora_info info{};
+            info.scale = 1.0f;
+            if (item.is_string()) {
+                info.path = item.get<std::string>();
+            } else if (item.is_object()) {
+                if (!cfg_get_string(item, "path", info.path, err)) {
+                    return LE_ERROR_INVALID_ARGUMENT;
+                }
+                if (!cfg_get_float(item, "scale", info.scale, err)) {
+                    return LE_ERROR_INVALID_ARGUMENT;
+                }
+            } else {
+                err = "field 'lora' entries must be strings or objects";
+                return LE_ERROR_INVALID_ARGUMENT;
+            }
+            if (info.path.empty()) {
+                err = "field 'lora[].path' must not be empty";
+                return LE_ERROR_INVALID_ARGUMENT;
+            }
+            {
+                std::error_code ec;
+                if (!std::filesystem::exists(std::filesystem::path(info.path), ec) || ec) {
+                    err = "lora file not found: " + info.path;
+                    return LE_ERROR_INVALID_ARGUMENT;
+                }
+            }
+            p.lora_adapters.push_back(std::move(info));
+        }
+    }
 
     // the engine does not sleep on its own: the app controls unloading explicitly
     p.sleep_idle_seconds = -1;

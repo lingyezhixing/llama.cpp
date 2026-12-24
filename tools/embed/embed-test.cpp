@@ -6,6 +6,7 @@
 #include "cpp-httplib/httplib.h"
 
 #include <atomic>
+#include <cmath>
 #include <fstream>
 #include <chrono>
 #include <condition_variable>
@@ -36,6 +37,36 @@ static void progress_cb(const char * stage, float progress, void * ud) {
     (void) ud;
     std::printf("[progress] %-14s %5.1f%%\n", stage, progress * 100.0f);
     std::fflush(stdout);
+}
+
+struct global_test_state {
+    std::atomic<int> log_count{0};
+    std::mutex mu;
+    std::vector<std::pair<std::string, int>> states;
+};
+
+static void test_log_cb(int level, const char * message, void * ud) {
+    (void) level;
+    (void) message;
+    ((global_test_state *) ud)->log_count.fetch_add(1);
+}
+
+static void test_state_cb(const char * model_id, int state, int status, const char * error, void * ud) {
+    (void) status;
+    (void) error;
+    auto * g = (global_test_state *) ud;
+    std::lock_guard<std::mutex> lock(g->mu);
+    g->states.emplace_back(model_id, state);
+}
+
+static bool has_state(global_test_state & g, const std::string & id, int state) {
+    std::lock_guard<std::mutex> lock(g.mu);
+    for (const auto & s : g.states) {
+        if (s.first == id && s.second == state) {
+            return true;
+        }
+    }
+    return false;
 }
 
 struct event_ctx {
@@ -138,12 +169,20 @@ struct load_args {
     int gpu_layers = 0;
 };
 
+static std::string alias_of(const std::string & id) {
+    return id + "-alias";
+}
+
 static std::string make_load_json(const load_args & a) {
     common_json cfg = common_json::object();
     cfg["id"] = a.id;
     cfg["model"] = a.model;
+    cfg["aliases"] = common_json::array({common_json(alias_of(a.id))});
     if (!a.mmproj.empty()) {
         cfg["mmproj"] = a.mmproj;
+        cfg["mmproj_use_gpu"] = false;
+        cfg["mtmd_batch_max_tokens"] = 1024;
+        cfg["video_fps"] = 4.0;
     }
     cfg["n_ctx"] = a.n_ctx;
     cfg["n_threads"] = a.threads;
@@ -151,6 +190,14 @@ static std::string make_load_json(const load_args & a) {
     cfg["n_gpu_layers"] = a.gpu_layers;
     cfg["n_parallel"] = 1;
     cfg["flash_attn"] = "auto";
+
+    common_json sampling = common_json::object();
+    sampling["temperature"] = 0.1;
+    sampling["top_k"] = 20;
+    sampling["top_p"] = 0.9;
+    sampling["repeat_penalty"] = 1.05;
+    sampling["seed"] = 42;
+    cfg["default_sampling"] = sampling;
     return cfg.dump();
 }
 
@@ -523,6 +570,177 @@ static bool test_http(le_engine * engine, const std::string & model, const std::
     return ok;
 }
 
+static bool test_props_and_alias(le_engine * engine, const std::string & id, const std::string & prompt) {
+    std::printf("\n=== default sampling props + alias routing ===\n");
+    bool ok = true;
+
+    {
+        event_ctx ctx;
+        ctx.print_stream = false;
+        le_request * req = le_engine_request(engine, id.c_str(), "/props", "", event_cb, &ctx);
+        le_request_wait(req, -1);
+        bool pok = ctx.done && ctx.status == 200;
+        try {
+            const common_json j = common_json::parse(ctx.body);
+            const common_json & p = j.at("default_generation_settings").at("params");
+            const double temp = p.at("temperature").get<double>();
+            const int top_k = p.at("top_k").get<int>();
+            const long long seed = p.at("seed").get<long long>();
+            const double penalty = p.at("repeat_penalty").get<double>();
+            pok &= std::abs(temp - 0.1) < 1e-4 && top_k == 20 && seed == 42 && std::abs(penalty - 1.05) < 1e-4;
+            std::printf("[props] temperature=%.2f top_k=%d seed=%lld repeat_penalty=%.2f\n", temp, top_k, seed, penalty);
+        } catch (const std::exception & e) {
+            std::fprintf(stderr, "[props] parse failed: %s body=%s\n", e.what(), ctx.body.substr(0, 400).c_str());
+            pok = false;
+        }
+        ok &= pok;
+        le_request_destroy(req);
+    }
+
+    {
+        char buf[8192];
+        size_t sz = sizeof(buf);
+        const int rc = le_engine_get_model_info(engine, alias_of(id).c_str(), buf, &sz);
+        std::printf("[alias] get_model_info('%s') rc=%d\n", alias_of(id).c_str(), rc);
+        ok &= rc == LE_OK;
+    }
+
+    {
+        event_ctx ctx;
+        ctx.print_stream = false;
+        le_request * req = start_chat(engine, alias_of(id), prompt, false, 16, ctx);
+        le_request_wait(req, -1);
+        print_response_text(ctx);
+        ok &= ctx.done && ctx.status == 200 && !ctx.canceled;
+        le_request_destroy(req);
+    }
+
+    return ok;
+}
+
+struct load_async_ctx {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    int status = -999;
+    std::string error;
+    std::atomic<int> progress{0};
+};
+
+static void load_async_progress(const char *, float, void * ud) {
+    ((load_async_ctx *) ud)->progress.fetch_add(1);
+}
+
+static void load_async_done(int status, const char * error, void * ud) {
+    auto * c = (load_async_ctx *) ud;
+    std::lock_guard<std::mutex> lock(c->mu);
+    c->status = status;
+    c->error = error ? error : "";
+    c->done = true;
+    c->cv.notify_all();
+}
+
+static bool test_async_and_configs(le_engine * engine, const test_opts & o, global_test_state & g) {
+    std::printf("\n=== async load + state/log callbacks + config validation ===\n");
+    bool ok = true;
+
+    auto expect_load_error = [&](const std::string & cfg, const std::string & needle, const char * name) {
+        char err[2048] = {0};
+        const int rc = le_engine_load_model(engine, cfg.c_str(), nullptr, nullptr, err, sizeof(err));
+        const bool eok = rc == LE_ERROR_INVALID_ARGUMENT && std::string(err).find(needle) != std::string::npos;
+        std::printf("[config] %s -> rc=%d err=\"%s\"\n", name, rc, err);
+        ok &= eok;
+    };
+
+    {
+        common_json cfg = common_json::object();
+        cfg["id"] = "bad-lora";
+        cfg["model"] = o.model;
+        common_json lora = common_json::object();
+        lora["path"] = "no-such-lora.gguf";
+        cfg["lora"] = common_json::array({common_json(lora)});
+        expect_load_error(cfg.dump(), "lora file not found", "missing lora");
+    }
+    {
+        common_json cfg = common_json::object();
+        cfg["id"] = "bad-image-tokens";
+        cfg["model"] = o.model;
+        cfg["image_min_tokens"] = 100;
+        cfg["image_max_tokens"] = 50;
+        expect_load_error(cfg.dump(), "image_min_tokens", "image token range");
+    }
+    {
+        common_json cfg = common_json::object();
+        cfg["id"] = "duplicate";
+        cfg["model"] = o.model;
+        cfg["aliases"] = common_json::array({common_json(alias_of(o.id))});
+        expect_load_error(cfg.dump(), "already loaded", "alias collision");
+    }
+
+    // async load success
+    {
+        load_args a{o.model, o.mmproj, "async-model", 1024, o.threads, o.gpu_layers};
+        const std::string cfg = make_load_json(a);
+        load_async_ctx ctx;
+        le_load_op * op = le_engine_load_model_async(engine, cfg.c_str(), load_async_progress, &ctx, load_async_done, &ctx);
+        ok &= op != nullptr;
+        if (op) {
+            const int wrc = le_load_op_wait(op, -1);
+            std::printf("[async-load] wait=%d status=%d progress=%d error=\"%s\"\n",
+                    wrc, ctx.status, ctx.progress.load(), ctx.error.c_str());
+            ok &= wrc == LE_OK && ctx.status == LE_OK && ctx.progress.load() > 0;
+            ok &= has_state(g, "async-model", LE_MODEL_STATE_LOADING) && has_state(g, "async-model", LE_MODEL_STATE_READY);
+            char buf[8192];
+            size_t sz = sizeof(buf);
+            ok &= le_engine_get_model_info(engine, alias_of("async-model").c_str(), buf, &sz) == LE_OK;
+            le_load_op_destroy(op);
+
+            std::printf("[async-load] unloading async-model\n");
+            ok &= le_engine_unload_model(engine, "async-model") == LE_OK;
+            ok &= has_state(g, "async-model", LE_MODEL_STATE_UNLOADING) && has_state(g, "async-model", LE_MODEL_STATE_UNLOADED);
+        }
+    }
+
+    // async load canceled before starting or while loading
+    {
+        load_args a{o.model, o.mmproj, "cancel-model", 512, o.threads, o.gpu_layers};
+        const std::string cfg = make_load_json(a);
+        load_async_ctx ctx;
+        le_load_op * op = le_engine_load_model_async(engine, cfg.c_str(), nullptr, nullptr, load_async_done, &ctx);
+        ok &= op != nullptr;
+        if (op) {
+            le_load_op_cancel(op);
+            le_load_op_wait(op, -1);
+            std::printf("[async-cancel] status=%d error=\"%s\"\n", ctx.status, ctx.error.c_str());
+            ok &= ctx.status == LE_ERROR_CANCELLED;
+            char buf[65536];
+            size_t sz = sizeof(buf);
+            ok &= le_engine_list_models(engine, buf, &sz) == LE_OK;
+            ok &= std::string(buf).find("\"id\":\"cancel-model\"") == std::string::npos;
+            le_load_op_destroy(op);
+        }
+    }
+
+    // requests queued on a 2-thread pool
+    {
+        const int n = 4;
+        event_ctx ctxs[n];
+        le_request * reqs[n] = {};
+        for (int i = 0; i < n; i++) {
+            reqs[i] = start_chat(engine, o.id, "Say hi.", false, 8, ctxs[i]);
+        }
+        for (int i = 0; i < n; i++) {
+            const int wrc = le_request_wait(reqs[i], 60000);
+            const bool rok = wrc == LE_OK && ctxs[i].done && ctxs[i].status == 200 && !ctxs[i].canceled;
+            std::printf("[pool] req%d wait=%d done=%d status=%d\n", i, wrc, (int) ctxs[i].done, ctxs[i].status);
+            ok &= rok;
+            le_request_destroy(reqs[i]);
+        }
+    }
+
+    return ok;
+}
+
 static void print_usage() {
     std::printf("usage: llama-embed-test --model PATH [--mmproj PATH] [--image PATH] [--id ID] [--n-ctx N] [--threads N] [--gpu-layers N] [--multi] [--prompt TEXT] [--verbose]\n");
 }
@@ -556,16 +774,22 @@ int main(int argc, char ** argv) {
         return 2;
     }
 
+    global_test_state gstate;
+
     le_engine_config ecfg = {};
     ecfg.struct_size = sizeof(ecfg);
-    ecfg.verbosity = o.verbose ? 4 : 2; // warnings and errors only by default
-    ecfg.log_to_stderr = 1;
+    ecfg.verbosity = o.verbose ? 4 : 3;
+    ecfg.log_to_stderr = 0;
+    ecfg.log_cb = test_log_cb;
+    ecfg.log_user_data = &gstate;
+    ecfg.request_threads = 2;
 
     le_engine * engine = le_engine_create(&ecfg);
     if (!engine) {
         std::fprintf(stderr, "le_engine_create failed\n");
         return 1;
     }
+    le_engine_set_model_state_callback(engine, test_state_cb, &gstate);
 
     bool ok = true;
 
@@ -573,6 +797,9 @@ int main(int argc, char ** argv) {
         le_engine_destroy(engine);
         return 1;
     }
+    std::printf("[log] callback messages so far: %d\n", gstate.log_count.load());
+    ok &= gstate.log_count.load() > 0;
+    ok &= has_state(gstate, o.id, LE_MODEL_STATE_LOADING) && has_state(gstate, o.id, LE_MODEL_STATE_READY);
 
     // list / info
     {
@@ -604,6 +831,8 @@ int main(int argc, char ** argv) {
         }
     }
 
+    ok &= test_props_and_alias(engine, o.id, o.prompt);
+    ok &= test_async_and_configs(engine, o, gstate);
     ok &= test_chat(engine, o.id, o.prompt);
     ok &= test_stream(engine, o.id, o.prompt);
     ok &= test_cancel(engine, o.id);
@@ -646,6 +875,7 @@ int main(int argc, char ** argv) {
     }
 
     ok &= test_unload_lifecycle(engine, o.id);
+    ok &= has_state(gstate, o.id, LE_MODEL_STATE_UNLOADING) && has_state(gstate, o.id, LE_MODEL_STATE_UNLOADED);
 
     le_engine_destroy(engine);
 

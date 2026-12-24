@@ -49,6 +49,10 @@ The harness checks:
 
 - load / list / info, non-streaming and streaming chat
 - cancellation of an in-process stream
+- log callback, model state callback (LOADING / READY / UNLOADING / UNLOADED / ERROR)
+- aliases (request, info, `/props` lookup) and `default_sampling` values
+- asynchronous load, async load cancellation, request pool queuing
+- config validation (missing LoRA file, image token range, alias collision)
 - HTTP frontend: health, API key check, CORS headers, preflight with Private Network Access, non-streaming and streaming chat, `/v1/models`, stop while streaming
 - vision input through `mmproj` (when `--mmproj` is given)
 - second model instance load / request / unload (when `--multi` is given)
@@ -58,11 +62,16 @@ The harness checks:
 
 `tools/embed/android` is a standalone Gradle library module:
 
-- Kotlin API in package `com.ggml.llama.embed`: `LlamaEngine`, `LlamaRequest`,
-  `ProgressListener`, `RequestListener`
+- Kotlin API in package `com.ggml.llama.embed`:
+  - `LlamaEngine`, `LlamaRequest`, `LlamaLoad`, `ProgressListener`, `RequestListener`
+  - high-level chat: `ChatMessage`, `ChatRequest`, `ChatChunk`, `ChatResult`,
+    `chatStream()` (Flow), `chat()` (suspend)
+  - model state: `ModelState`, `ModelStateInfo`, `ModelStateListener`,
+    `LlamaEngine.modelStates` (StateFlow)
 - Native code builds one `libllama_embed.so` per ABI (all llama.cpp dependencies are static),
   for `arm64-v8a` and `x86_64`, with 16 KB page size alignment
 - Uses NDK 29.0.13113456 and CMake 3.31.6; CPU backend, OpenMP and KleidiAI are off for now
+- Depends on `kotlinx-coroutines-core` for `Flow` and suspending helpers
 
 Build:
 
@@ -77,21 +86,40 @@ or open `tools/embed/android` as a library module in Android Studio. The AAR is 
 Minimal Kotlin usage:
 
 ```kotlin
-val engine = LlamaEngine.create(verbosity = 2, logToStderr = false)
-engine.loadModel("""{"id":"test","model":"/path/to/model.gguf","mmproj":"/path/to/mmproj.gguf","n_ctx":2048,"n_threads":4}""")
+val engine = LlamaEngine.create(verbosity = 2, logToStderr = false, requestThreads = 4)
 
-val req = engine.chat("test", chatRequestBodyJson, object : RequestListener {
-    override fun onHeaders(status: Int, contentType: String?) {}
-    override fun onData(data: ByteArray) { /* SSE chunk bytes */ }
-    override fun onDone(status: Int, canceled: Boolean) {}
-    override fun onError(status: Int, message: String) {}
+engine.addModelStateListener(ModelStateListener { info ->
+    println("${info.id} -> ${info.state}")
 })
+
+// suspending / cancellable load
+engine.loadModelAwait(
+    """{"id":"test","model":"/path/to/model.gguf","mmproj":"/path/to/mmproj.gguf",
+        "aliases":["my-model"],"n_ctx":2048,"n_threads":4,
+        "default_sampling":{"temperature":0.7,"top_k":40}}""",
+    ProgressListener { stage, progress -> /* 0..1 */ }
+)
+
+// high-level streaming chat (Flow<ChatChunk>)
+engine.chatStream(
+    ChatRequest(
+        model = "my-model",
+        messages = listOf(ChatMessage("user", "Say hello")),
+        maxTokens = 128,
+    )
+).collect { chunk -> print(chunk.content ?: "") }
+
+// or collect the full answer
+val result: ChatResult = engine.chat(ChatRequest(messages = listOf(ChatMessage("user", "Hi"))))
+
+// low-level request uses the request worker pool and is auto-released after DONE
+val req = engine.chat("test", rawRequestBodyJson, requestListener)
 req.await()
-req.close()
 
 engine.startHttp("""{"host":"127.0.0.1","port":0,"api_key":"secret"}""")
 val info = engine.httpInfo()
 engine.stopHttp()
+
 engine.unloadModel("test")
 engine.close()
 ```
@@ -99,16 +127,24 @@ engine.close()
 Notes:
 
 - Only one `LlamaEngine` may exist per process. Create it once and close it when done.
-- All calls block the calling thread except the listener callbacks; call them off the main thread.
-- Listener callbacks run on the native request thread. Do not call `LlamaRequest.close()` from
-  inside a listener callback.
+- `loadModel()` / `loadModelAsync().await()` / `request().await()` block the calling thread; call
+  them off the main thread. `loadModelAwait()` and `chat()` are suspending; `Flow` callbacks are
+  delivered on the collector context.
+- Request execution uses a worker pool (`requestThreads`, default 4). A request owns no dedicated
+  OS thread; its native handle is released automatically after DONE. `LlamaRequest.close()` only
+  cancels/releases early and is safe after completion; from inside a listener callback it only
+  cancels.
+- Native logs on Android go to logcat with tag `llama-embed` (verbosity is the engine `verbosity`).
 - The HTTP frontend binds a local socket; the app must hold `android.permission.INTERNET`.
   Keeping the HTTP frontend alive in background requires the app's own foreground service.
-- Native log output currently goes to stderr/stdout, not logcat.
+- Model config also supports `lora: [{"path":..., "scale":...}]`, `mmproj_use_gpu`,
+  `image_min_tokens`, `image_max_tokens`, `mtmd_batch_max_tokens`, `video_fps`; see `embed.h`.
 
 ## Current limitations / next steps
 
-- One OS thread per in-process request; replace with a pool if request concurrency grows.
 - Android build is CPU-only so far (no KleidiAI/OpenMP/Vulkan tuning yet).
-- No model aliases beyond the model id yet, no LoRA hot swap, no idle sleep / context checkpoint controls exposed.
+- A queued request canceled before a worker picks it up is only released once a worker is free.
+- Canceling an active model load does not interrupt `llama_model_load`; it unloads after unpacking.
+- No model download / SAF `content://` / fd paths; app passes real local file paths.
+- No memory budget/auto-eviction, no idle sleep / context checkpoint controls exposed yet.
 - `server-context` is an internal llama.cpp layer; keep the glue code thin and expect adaptation work when syncing upstream.

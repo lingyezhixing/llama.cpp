@@ -1,6 +1,20 @@
 package com.ggml.llama.embed
 
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.suspendCancellableCoroutine
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class LlamaException(message: String) : RuntimeException(message)
 
@@ -9,7 +23,7 @@ fun interface ProgressListener {
 }
 
 /**
- * Receives events for one in-process request. Callbacks run on the native request thread
+ * Receives events for one in-process request. Callbacks run on a native request worker thread
  * (not the Android main thread).
  */
 interface RequestListener {
@@ -19,14 +33,55 @@ interface RequestListener {
     fun onError(status: Int, message: String)
 }
 
+enum class ModelState(val code: Int) {
+    LOADING(1),
+    READY(2),
+    UNLOADING(3),
+    UNLOADED(4),
+    ERROR(5);
+
+    companion object {
+        fun fromCode(code: Int): ModelState = entries.firstOrNull { it.code == code } ?: ERROR
+    }
+}
+
+data class ModelStateInfo(
+    val id: String,
+    val state: ModelState,
+    val status: Int = 0,
+    val error: String? = null,
+)
+
+/** Called on arbitrary native threads on model lifecycle changes. */
+fun interface ModelStateListener {
+    fun onModelState(info: ModelStateInfo)
+}
+
 /**
  * Process-internal llama.cpp engine. Only one engine may exist per process; create it once
  * (for example in Application.onCreate) and close it when the process no longer needs it.
- *
- * Loading, unloading and awaiting requests block the calling thread; call them off the main thread.
  */
 class LlamaEngine private constructor(private val handle: Long) : AutoCloseable {
     private val closed = AtomicBoolean(false)
+    private val stateListeners = CopyOnWriteArrayList<ModelStateListener>()
+
+    private val _modelStates = MutableStateFlow<Map<String, ModelStateInfo>>(emptyMap())
+    val modelStates: StateFlow<Map<String, ModelStateInfo>> = _modelStates.asStateFlow()
+
+    init {
+        NativeBridge.nativeSetModelStateListener(handle, NativeModelStateCallback { id, stateCode, status, error ->
+            val state = ModelState.fromCode(stateCode)
+            val info = ModelStateInfo(id, state, status, error)
+            if (state == ModelState.UNLOADED) {
+                _modelStates.update { it - id }
+            } else {
+                _modelStates.update { it + (id to info) }
+            }
+            for (listener in stateListeners) {
+                listener.onModelState(info)
+            }
+        })
+    }
 
     private fun checkOpen() {
         if (closed.get()) {
@@ -34,9 +89,17 @@ class LlamaEngine private constructor(private val handle: Long) : AutoCloseable 
         }
     }
 
+    fun addModelStateListener(listener: ModelStateListener) {
+        stateListeners.add(listener)
+    }
+
+    fun removeModelStateListener(listener: ModelStateListener) {
+        stateListeners.remove(listener)
+    }
+
     /**
-     * Load a model from a JSON config. Throws LlamaException on failure.
-     * Config fields are documented in tools/embed/embed.h.
+     * Load a model synchronously from a JSON config. Blocks the calling thread; call it off the
+     * main thread. Throws LlamaException on failure. Config fields are documented in embed.h.
      */
     fun loadModel(configJson: String, listener: ProgressListener? = null) {
         checkOpen()
@@ -46,19 +109,60 @@ class LlamaEngine private constructor(private val handle: Long) : AutoCloseable 
         }
     }
 
-    /** Returns true when the model was unloaded, false when no such model id is loaded. */
+    /**
+     * Start loading a model on a background thread. Returns immediately. onComplete is called on
+     * a native thread with null on success or the exception on failure.
+     */
+    fun loadModelAsync(
+        configJson: String,
+        listener: ProgressListener? = null,
+        onComplete: ((LlamaException?) -> Unit)? = null,
+    ): LlamaLoad {
+        checkOpen()
+        val done = LoadDoneListener { status, error ->
+            val ex = if (status == 0) null else LlamaException(error ?: "load failed with status $status")
+            onComplete?.invoke(ex)
+        }
+        val id = NativeBridge.nativeLoadModelAsync(handle, configJson, listener, done)
+        if (id == 0L) {
+            throw LlamaException("failed to start async load")
+        }
+        return LlamaLoad(id)
+    }
+
+    /**
+     * Suspending wrapper around loadModelAsync. Canceling the coroutine asks the native load to
+     * cancel (queued loads stop before starting; an active load is discarded after it finishes).
+     * Throws LlamaException on failure and CancellationException when canceled.
+     */
+    suspend fun loadModelAwait(configJson: String, listener: ProgressListener? = null) {
+        suspendCancellableCoroutine<Unit> { cont: CancellableContinuation<Unit> ->
+            val load = loadModelAsync(configJson, listener) { ex ->
+                if (cont.isActive) {
+                    if (ex == null) {
+                        cont.resume(Unit)
+                    } else {
+                        cont.resumeWithException(ex)
+                    }
+                }
+            }
+            cont.invokeOnCancellation { load.cancel() }
+        }
+    }
+
+    /** Returns true when the model was unloaded, false when no such id/alias is loaded. */
     fun unloadModel(modelId: String): Boolean {
         checkOpen()
         return NativeBridge.nativeUnloadModel(handle, modelId) == 0
     }
 
-    /** Model info as JSON, or null when not loaded. */
+    /** Model info as JSON, or null when not loaded. Accepts an id or alias. */
     fun getModelInfo(modelId: String): String? {
         checkOpen()
         return NativeBridge.nativeGetModelInfo(handle, modelId)
     }
 
-    /** JSON array of loaded models: [{"id":..., "state":...}]. */
+    /** JSON array of loaded models: [{"id":..., "state":..., "aliases":[...]}]. */
     fun listModels(): String {
         checkOpen()
         return NativeBridge.nativeListModels(handle) ?: "[]"
@@ -66,13 +170,13 @@ class LlamaEngine private constructor(private val handle: Long) : AutoCloseable 
 
     /**
      * Submit an in-process request using a llama-server route path and JSON body.
-     * modelId may be null when exactly one model is loaded.
+     * modelId selects a model by id or alias; null is allowed when exactly one model is loaded.
      */
     fun request(
         modelId: String?,
         path: String,
         body: String,
-        listener: RequestListener
+        listener: RequestListener,
     ): LlamaRequest {
         checkOpen()
         val req = NativeBridge.nativeRequest(handle, modelId, path, body, listener)
@@ -82,9 +186,88 @@ class LlamaEngine private constructor(private val handle: Long) : AutoCloseable 
         return LlamaRequest(req)
     }
 
-    /** Convenience wrapper for POST /v1/chat/completions. */
+    /** Low-level convenience wrapper for POST /v1/chat/completions. */
     fun chat(modelId: String?, bodyJson: String, listener: RequestListener): LlamaRequest {
         return request(modelId, "/v1/chat/completions", bodyJson, listener)
+    }
+
+    /**
+     * High-level streaming chat: builds the OpenAI request body, parses SSE chunks and emits
+     * text/reasoning deltas. HTTP failures and server errors terminate the flow with LlamaException.
+     * Canceling the collector cancels the native request.
+     */
+    fun chatStream(request: ChatRequest): Flow<ChatChunk> = channelFlow {
+        val parser = SseChatParser()
+        val reqRef = AtomicReference<LlamaRequest?>(null)
+        val finished = AtomicBoolean(false)
+
+        fun finish(error: Throwable? = null) {
+            if (finished.compareAndSet(false, true)) {
+                if (error == null) close() else close(error)
+            }
+        }
+
+        val listener = object : RequestListener {
+            override fun onHeaders(status: Int, contentType: String?) {
+                parser.onHeaders(contentType)
+            }
+
+            override fun onData(data: ByteArray) {
+                try {
+                    for (chunk in parser.feed(data)) {
+                        trySend(chunk)
+                    }
+                } catch (t: Throwable) {
+                    reqRef.get()?.cancel()
+                    finish(t)
+                }
+            }
+
+            override fun onDone(status: Int, canceled: Boolean) {
+                if (status != 200) {
+                    finish(LlamaException(parser.errorMessage("request failed with status $status")))
+                    return
+                }
+                if (canceled) {
+                    finish()
+                    return
+                }
+                try {
+                    val tail = if (parser.isEventStream()) parser.finishEventStream() else parser.finishNonStream()
+                    for (chunk in tail) {
+                        trySend(chunk)
+                    }
+                    finish()
+                } catch (t: Throwable) {
+                    finish(t)
+                }
+            }
+
+            override fun onError(status: Int, message: String) {
+                finish(LlamaException("$message (status $status)"))
+            }
+        }
+
+        val req = request(request.model, "/v1/chat/completions", buildChatBody(request, true), listener)
+        reqRef.set(req)
+        awaitClose {
+            if (!finished.get()) {
+                req.cancel()
+            }
+        }
+    }
+
+    /** High-level non-streaming helper: collects chatStream() into a ChatResult. */
+    suspend fun chat(request: ChatRequest): ChatResult {
+        val content = StringBuilder()
+        val reasoning = StringBuilder()
+        var finishReason: String? = null
+        chatStream(request).collect { chunk ->
+            chunk.content?.let { content.append(it) }
+            chunk.reasoningContent?.let { reasoning.append(it) }
+            chunk.finishReason?.let { finishReason = it }
+        }
+        return ChatResult(content.toString(), reasoning.toString(), finishReason)
     }
 
     /**
@@ -104,7 +287,7 @@ class LlamaEngine private constructor(private val handle: Long) : AutoCloseable 
         NativeBridge.nativeHttpStop(handle)
     }
 
-    /** HTTP frontend status JSON, or null when stopped: {"running":...,"host":...,"port":...,"url":...}. */
+    /** HTTP frontend status JSON, or null when stopped. */
     fun httpInfo(): String? {
         checkOpen()
         return NativeBridge.nativeHttpGetInfo(handle)
@@ -112,13 +295,18 @@ class LlamaEngine private constructor(private val handle: Long) : AutoCloseable 
 
     override fun close() {
         if (closed.compareAndSet(false, true)) {
+            stateListeners.clear()
             NativeBridge.nativeDestroy(handle)
         }
     }
 
     companion object {
-        fun create(verbosity: Int = 3, logToStderr: Boolean = false): LlamaEngine {
-            val handle = NativeBridge.nativeCreate(verbosity, logToStderr)
+        fun create(
+            verbosity: Int = 3,
+            logToStderr: Boolean = false,
+            requestThreads: Int = 0,
+        ): LlamaEngine {
+            val handle = NativeBridge.nativeCreate(verbosity, logToStderr, requestThreads)
             if (handle == 0L) {
                 throw LlamaException("failed to create engine (only one engine per process is allowed)")
             }

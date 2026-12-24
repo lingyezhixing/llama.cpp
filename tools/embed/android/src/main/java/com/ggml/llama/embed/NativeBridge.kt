@@ -5,13 +5,24 @@ internal object NativeBridge {
         System.loadLibrary("llama_embed")
     }
 
-    external fun nativeCreate(verbosity: Int, logToStderr: Boolean): Long
+    external fun nativeCreate(verbosity: Int, logToStderr: Boolean, requestThreads: Int): Long
     external fun nativeDestroy(engine: Long)
 
     external fun nativeLoadModel(engine: Long, configJson: String, listener: ProgressListener?): String?
+    external fun nativeLoadModelAsync(
+        engine: Long,
+        configJson: String,
+        listener: ProgressListener?,
+        doneListener: LoadDoneListener
+    ): Long
+    external fun nativeLoadOpCancel(load: Long)
+    external fun nativeLoadOpWait(load: Long, timeoutMs: Int): Int
+
     external fun nativeUnloadModel(engine: Long, modelId: String): Int
     external fun nativeGetModelInfo(engine: Long, modelId: String): String?
     external fun nativeListModels(engine: Long): String?
+
+    external fun nativeSetModelStateListener(engine: Long, listener: NativeModelStateCallback?)
 
     external fun nativeRequest(
         engine: Long,
